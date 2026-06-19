@@ -7,14 +7,15 @@ from ..core.config import MercadoPagoCredentials, PixModuleConfig
 from ..core.providers.base import PaymentProvider
 from ..core.services import PixPaymentService
 from ..core.webhook import WebhookProcessor
-from ..flask_integration.config_loader import load_env, load_mercado_pago_credentials, load_pix_module_config
-from ..flask_integration.repositories import SqlAlchemyPaymentRepository
-from ..flask_integration.routes import create_pix_blueprint
+from ..config import load_env, load_mercado_pago_credentials, load_pix_module_config
+from ..repositories import SqlAlchemyPaymentRepository
+from ..routes import create_pix_blueprint
 from ..models import db
 from ..providers import MercadoPagoProvider
 from ..utils import configure_logging
 
 logger = logging.getLogger(__name__)
+
 
 
 class FlaskPixPaymentModule:
@@ -48,6 +49,15 @@ class FlaskPixPaymentModule:
 
     def init_app(self, app: Flask) -> None:
         logger.info("Inicializando módulo de pagamentos PIX Flask")
+
+        # Initialize rate limiter defined in routes module (avoids circular import)
+        try:
+            from . import routes as _routes
+
+            if hasattr(_routes, 'limiter'):
+                _routes.limiter.init_app(app)
+        except Exception:
+            pass
 
         db.init_app(app)
 

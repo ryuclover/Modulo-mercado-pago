@@ -10,6 +10,11 @@ from ..core.exceptions import InvalidPaymentData, PaymentException, PaymentNotFo
 from ..core.services import PixPaymentService
 from ..core.webhook import WebhookProcessor
 from ..schemas import CreatePixPaymentRequest, PixPaymentListResponse, PixPaymentResponse
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+
+# Local limiter instance — will be initialized by module.init_app at runtime
+limiter = Limiter(key_func=get_remote_address)
 
 logger = logging.getLogger(__name__)
 
@@ -18,8 +23,9 @@ def create_pix_blueprint(service: PixPaymentService, webhook_processor: WebhookP
     bp = Blueprint("pix_payments", __name__, url_prefix="/payments/pix")
 
     @bp.route("/", methods=["POST"])
+    @limiter.limit("10 per minute")
     def create_payment():
-        data = request.get_json()
+        data = request.get_json(silent=True)
         if not data:
             return jsonify({"error": "JSON body is required"}), 400
 
@@ -50,6 +56,7 @@ def create_pix_blueprint(service: PixPaymentService, webhook_processor: WebhookP
             return jsonify({"error": "Internal server error"}), 500
 
     @bp.route("/", methods=["GET"])
+    @limiter.limit("60 per minute")
     def list_payments():
         page = request.args.get("page", 1, type=int)
         per_page = min(request.args.get("per_page", 20, type=int), 100)
@@ -69,6 +76,7 @@ def create_pix_blueprint(service: PixPaymentService, webhook_processor: WebhookP
         return jsonify(response_data.model_dump()), 200
 
     @bp.route("/<payment_id>", methods=["GET"])
+    @limiter.limit("30 per minute")
     def get_payment(payment_id: str):
         try:
             payment = service.get_payment(payment_id)
@@ -81,6 +89,7 @@ def create_pix_blueprint(service: PixPaymentService, webhook_processor: WebhookP
             return jsonify({"error": "Internal server error"}), 500
 
     @bp.route("/<payment_id>/sync", methods=["POST"])
+    @limiter.limit("20 per minute")
     def sync_payment_status(payment_id: str):
         try:
             payment = service.sync_payment_status(payment_id)
@@ -95,6 +104,7 @@ def create_pix_blueprint(service: PixPaymentService, webhook_processor: WebhookP
             return jsonify({"error": "Internal server error"}), 500
 
     @bp.route("/webhook", methods=["POST"])
+    @limiter.limit("100 per minute")
     def webhook():
         signature = request.headers.get("X-Signature")
         if not signature:

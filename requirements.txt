@@ -1,6 +1,14 @@
 Flask==2.3.0
 Flask-SQLAlchemy==3.0.0
-SQLAlchemy==2.0.0
-Pydantic[email]==2.0.0
+SQLAlchemy==1.4.48
+Pydantic[email]==2.8.1
 python-dotenv==1.0.0
 requests==2.31.0
+Werkzeug==2.3.0
+pytest
+pytest-cov
+pybreaker
+Flask-Limiter
+email-validator
+python-json-logger
+alembic

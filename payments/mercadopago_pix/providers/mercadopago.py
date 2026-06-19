@@ -7,6 +7,7 @@ import logging
 from typing import Optional
 
 import requests
+from pybreaker import CircuitBreaker
 
 from ..core.config import MercadoPagoCredentials
 from ..core.exceptions import ConfigurationError, PaymentProviderException
@@ -28,6 +29,8 @@ class MercadoPagoProvider(PaymentProvider):
             "Content-Type": "application/json",
         }
         self.base_url = credentials.base_url
+        # Circuit breaker to avoid cascading failures to Mercado Pago
+        self.breaker = CircuitBreaker(fail_max=5, reset_timeout=60)
 
     def create_payment(
         self,
@@ -55,59 +58,71 @@ class MercadoPagoProvider(PaymentProvider):
             payload["notification_url"] = self.credentials.notification_url
 
         try:
-            response = requests.post(
-                f"{self.base_url}/payments",
-                json=payload,
-                headers=self.headers,
-                timeout=10,
-            )
-
-            if response.status_code not in (200, 201):
-                raise PaymentProviderException(
-                    f"Erro ao criar pagamento no Mercado Pago: {response.text}",
-                    "MERCADO_PAGO_CREATE_ERROR",
+            response = self.breaker.call(
+                lambda: requests.post(
+                    f"{self.base_url}/payments",
+                    json=payload,
+                    headers=self.headers,
+                    timeout=10,
                 )
+            )
+        except Exception as exc:
+            raise PaymentProviderException("Erro ao conectar com Mercado Pago", "MERCADO_PAGO_CONNECTION_ERROR") from exc
 
-            data = response.json()
-            return PaymentResponse(
-                payment_id=str(data["id"]),
-                status=self.map_status(data.get("status")),
-                qr_code=data.get("point_of_interaction", {}).get("transaction_data", {}).get("qr_code"),
-                copy_paste_code=data.get("point_of_interaction", {}).get("transaction_data", {}).get("copy_paste_code"),
-                metadata={"mercado_pago_id": data["id"]},
+        if response.status_code not in (200, 201):
+            raise PaymentProviderException(
+                f"Erro ao criar pagamento no Mercado Pago: {response.text}",
+                "MERCADO_PAGO_CREATE_ERROR",
             )
 
-        except requests.RequestException as exc:
-            raise PaymentProviderException("Erro ao conectar com Mercado Pago", "MERCADO_PAGO_CONNECTION_ERROR") from exc
-        except (KeyError, ValueError) as exc:
+        try:
+            data = response.json()
+        except ValueError as exc:
             raise PaymentProviderException("Erro ao processar resposta do Mercado Pago", "MERCADO_PAGO_PARSE_ERROR") from exc
+
+        tx_data = data.get("point_of_interaction", {}).get("transaction_data", {})
+        qr = tx_data.get("qr_code")
+        copy = tx_data.get("copy_paste_code") or qr
+
+        return PaymentResponse(
+            payment_id=str(data["id"]),
+            status=self.map_status(data.get("status")),
+            qr_code=qr,
+            copy_paste_code=copy,
+            metadata={"mercado_pago_id": data["id"]},
+        )
 
     def get_payment(self, payment_id: str) -> PaymentResponse:
         try:
-            response = requests.get(
-                f"{self.base_url}/payments/{payment_id}",
-                headers=self.headers,
-                timeout=10,
-            )
-
-            if response.status_code == 404:
-                raise PaymentProviderException(f"Pagamento {payment_id} não encontrado", "PAYMENT_NOT_FOUND")
-
-            if response.status_code != 200:
-                raise PaymentProviderException(
-                    f"Erro ao consultar pagamento no Mercado Pago: {response.text}",
-                    "MERCADO_PAGO_FETCH_ERROR",
+            response = self.breaker.call(
+                lambda: requests.get(
+                    f"{self.base_url}/payments/{payment_id}",
+                    headers=self.headers,
+                    timeout=10,
                 )
+            )
+        except Exception as exc:
+            raise PaymentProviderException("Erro ao conectar com Mercado Pago", "MERCADO_PAGO_CONNECTION_ERROR") from exc
 
-            data = response.json()
-            return PaymentResponse(
-                payment_id=str(data["id"]),
-                status=self.map_status(data.get("status")),
-                metadata={"mercado_pago_id": data["id"], "status_detail": data.get("status_detail")},
+        if response.status_code == 404:
+            raise PaymentProviderException(f"Pagamento {payment_id} não encontrado", "PAYMENT_NOT_FOUND")
+
+        if response.status_code != 200:
+            raise PaymentProviderException(
+                f"Erro ao consultar pagamento no Mercado Pago: {response.text}",
+                "MERCADO_PAGO_FETCH_ERROR",
             )
 
-        except requests.RequestException as exc:
-            raise PaymentProviderException("Erro ao conectar com Mercado Pago", "MERCADO_PAGO_CONNECTION_ERROR") from exc
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise PaymentProviderException("Erro ao processar resposta do Mercado Pago", "MERCADO_PAGO_PARSE_ERROR") from exc
+
+        return PaymentResponse(
+            payment_id=str(data["id"]),
+            status=self.map_status(data.get("status")),
+            metadata={"mercado_pago_id": data["id"], "status_detail": data.get("status_detail")},
+        )
 
     def validate_webhook(self, request_body: bytes, signature: str) -> dict:
         try:

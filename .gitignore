@@ -5,8 +5,10 @@ __pycache__/
 
 # Virtualenv
 venv/
+.venv/
 .env
 .env.*
+.pytest_cache/
 
 # Byte-compiled / optimized / DLL files
 *.pyc

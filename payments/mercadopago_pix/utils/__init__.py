@@ -21,11 +21,32 @@ def configure_logging(name: str, level: str = "INFO") -> logging.Logger:
 
     if not logger.handlers:
         handler = logging.StreamHandler()
-        formatter = logging.Formatter(
-            "%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-            datefmt="%Y-%m-%d %H:%M:%S",
-        )
-        handler.setFormatter(formatter)
+        try:
+            from pythonjsonlogger import jsonlogger
+
+            class RequestIDFilter(logging.Filter):
+                def filter(self, record: logging.LogRecord) -> bool:
+                    try:
+                        from flask import g
+
+                        record.request_id = getattr(g, "request_id", None)
+                    except Exception:
+                        record.request_id = None
+                    # redact potential sensitive keys in message? leave message as-is
+                    return True
+
+            fmt = jsonlogger.JsonFormatter(
+                fmt="%(asctime)s %(levelname)s %(name)s %(message)s %(request_id)s",
+            )
+            handler.setFormatter(fmt)
+            handler.addFilter(RequestIDFilter())
+        except Exception:
+            formatter = logging.Formatter(
+                "%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+                datefmt="%Y-%m-%d %H:%M:%S",
+            )
+            handler.setFormatter(formatter)
+
         logger.addHandler(handler)
 
     return logger

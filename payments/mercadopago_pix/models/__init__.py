@@ -52,3 +52,30 @@ class PixPayment(db.Model):
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
+
+
+class ProcessedWebhook(db.Model):
+    """Tabela para rastrear webhooks já processados e seus resultados."""
+
+    __tablename__ = "processed_webhooks"
+
+    id = db.Column(db.String(128), primary_key=True, nullable=False)
+    processed_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    payload = db.Column(db.JSON, nullable=True)
+    result = db.Column(db.JSON, nullable=True)
+
+
+class PaymentAuditLog(db.Model):
+    """Tabela de auditoria para mudanças em pagamentos."""
+
+    __tablename__ = "payment_audit_logs"
+
+    id = db.Column(db.String(36), primary_key=True, nullable=False)
+    payment_id = db.Column(db.String(36), nullable=False, index=True)
+    action = db.Column(db.String(50), nullable=False)
+    old_status = db.Column(db.String(50), nullable=True)
+    new_status = db.Column(db.String(50), nullable=True)
+    changed_by = db.Column(db.String(255), nullable=True)
+    request_id = db.Column(db.String(100), nullable=True, index=True)
+    details = db.Column(db.JSON, nullable=True)
+    timestamp = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc), index=True)

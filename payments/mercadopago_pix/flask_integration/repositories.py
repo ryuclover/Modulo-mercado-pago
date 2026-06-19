@@ -6,6 +6,9 @@ from ..core.entities import PixPaymentEntity
 from ..core.exceptions import PaymentNotFound
 from ..core.repositories.base import PaymentRepository
 from ..models import PixPayment, db
+from ..models import PaymentAuditLog
+import uuid
+from flask import g
 
 
 class SqlAlchemyPaymentRepository(PaymentRepository):
@@ -25,6 +28,22 @@ class SqlAlchemyPaymentRepository(PaymentRepository):
         )
         db.session.add(model)
         db.session.commit()
+        # Audit log: creation
+        try:
+            audit = PaymentAuditLog(
+                id=str(uuid.uuid4()),
+                payment_id=model.id,
+                action="created",
+                old_status=None,
+                new_status=model.status,
+                changed_by="system",
+                request_id=getattr(g, "request_id", None),
+                details={"external_reference": model.external_reference},
+            )
+            db.session.add(audit)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
         return self._to_entity(model)
 
     def get_by_id(self, payment_id: str) -> PixPaymentEntity:
@@ -61,9 +80,28 @@ class SqlAlchemyPaymentRepository(PaymentRepository):
         if not model:
             raise PaymentNotFound(payment.id)
 
+        old_status = model.status
         model.status = payment.status
         model.custom_metadata = payment.custom_metadata
         db.session.commit()
+
+        # Audit log: status update
+        try:
+            audit = PaymentAuditLog(
+                id=str(uuid.uuid4()),
+                payment_id=model.id,
+                action="status_updated",
+                old_status=old_status,
+                new_status=model.status,
+                changed_by="system",
+                request_id=getattr(g, "request_id", None),
+                details={"status_detail": (payment.custom_metadata or {}).get("mercado_pago_status_detail")},
+            )
+            db.session.add(audit)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+
         return self._to_entity(model)
 
     def _to_entity(self, model: PixPayment) -> PixPaymentEntity:

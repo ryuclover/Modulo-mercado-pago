@@ -1,7 +1,10 @@
 """Schemas de validação para pagamentos PIX."""
 
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Optional, Any
+import json
+import re
+from datetime import datetime, timezone
 
 from pydantic import BaseModel, EmailStr, Field, field_validator, field_serializer, ConfigDict
 
@@ -23,6 +26,38 @@ class CreatePixPaymentRequest(BaseModel):
         if round(v, 2) != v:
             raise ValueError("Valor deve ter no máximo 2 casas decimais")
         return round(v, 2)
+
+    @field_validator("description")
+    def strip_description(cls, v: str) -> str:
+        if v is None:
+            return v
+        return v.strip()
+
+    @field_validator("payer_email")
+    def normalize_email(cls, v: EmailStr) -> EmailStr:
+        # garante lowercase e trim
+        return EmailStr(str(v).strip().lower())
+
+    @field_validator("external_reference")
+    def clean_external_ref(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        v = v.strip()
+        # permitir apenas caracteres seguros (alfa-num + -_.)
+        if not re.match(r"^[A-Za-z0-9\-_.]+$", v):
+            raise ValueError("external_reference contém caracteres inválidos")
+        return v
+
+    @field_validator("metadata")
+    def validate_metadata(cls, v: Optional[dict]) -> Optional[dict]:
+        if v is None:
+            return None
+        # garantir chaves como string e valores serializáveis em JSON
+        try:
+            json.dumps(v)
+        except Exception:
+            raise ValueError("metadata deve ser um objeto JSON-serializável")
+        return v
 
 
 class PixPaymentResponse(BaseModel):
@@ -75,3 +110,37 @@ class WebhookPaymentNotification(BaseModel):
     type: str
     user_id: int
     date_created: str
+
+    model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("date_created")
+    def parse_date_created(cls, v: str) -> str | datetime:
+        if v is None:
+            return v
+        # aceita ISO strings com Z
+        try:
+            if v.endswith("Z"):
+                v2 = v.replace("Z", "+00:00")
+            else:
+                v2 = v
+            return datetime.fromisoformat(v2).astimezone(timezone.utc)
+        except Exception:
+            raise ValueError("date_created deve ser uma ISO datetime válida")
+
+    @field_validator("user_id")
+    def validate_user_id(cls, v: Any) -> int:
+        try:
+            uid = int(v)
+        except Exception:
+            raise ValueError("user_id deve ser um inteiro")
+        if uid < 0:
+            raise ValueError("user_id inválido")
+        return uid
+
+    @field_validator("action")
+    def validate_action(cls, v: str) -> str:
+        allowed = {"created", "updated", "deleted", "patched"}
+        if v not in allowed:
+            # não falha feio — apenas normaliza para lowercase
+            return v.lower()
+        return v
