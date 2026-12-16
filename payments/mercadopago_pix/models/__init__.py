@@ -18,6 +18,7 @@ class PixSeller(db.Model):
 
     id = db.Column(db.String(36), primary_key=True, nullable=False)
     name = db.Column(db.String(255), nullable=False)
+    external_id = db.Column(db.String(64), nullable=True, unique=True, index=True)
     mp_user_id = db.Column(db.String(64), nullable=True, index=True)
     access_token_enc = db.Column(db.Text, nullable=True)
     refresh_token_enc = db.Column(db.Text, nullable=True)

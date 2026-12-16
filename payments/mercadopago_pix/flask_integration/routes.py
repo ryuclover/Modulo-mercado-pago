@@ -9,7 +9,7 @@ from typing import Optional
 from flask import Blueprint, jsonify, request
 from pydantic import ValidationError
 
-from ..core.exceptions import PaymentException
+from ..core.exceptions import PaymentException, SellerNotFound
 from ..core.sellers import SellerService
 from ..core.services import PixPaymentService
 from ..core.webhook import WebhookProcessor
@@ -88,6 +88,7 @@ def create_pix_blueprint(
             payer_name=payload.payer_name,
             external_reference=payload.external_reference,
             seller_id=payload.seller_id,
+            seller_external_id=payload.seller_external_id,
             metadata=payload.metadata,
         )
         return jsonify(PixPaymentResponse.model_validate(payment).model_dump()), 201
@@ -152,13 +153,19 @@ def create_pix_blueprint(
             except ValidationError as exc:
                 return jsonify({"error": _validation_message(exc), "code": "INVALID_SELLER_DATA"}), 400
 
-            seller, authorization_url = seller_service.create(payload.name, payload.fee_percent)
+            seller, authorization_url = seller_service.create(payload.name, payload.fee_percent, payload.external_id)
             return jsonify({**seller_json(seller), "authorization_url": authorization_url}), 201
 
         @bp.route("/sellers", methods=["GET"])
         @require_api_key
         @handled
         def list_sellers():
+            external_id = request.args.get("external_id")
+            if external_id:
+                try:
+                    return jsonify({"items": [seller_json(seller_service.get_by_external_id(external_id))]}), 200
+                except SellerNotFound:
+                    return jsonify({"items": []}), 200
             return jsonify({"items": [seller_json(s) for s in seller_service.list()]}), 200
 
         @bp.route("/sellers/<seller_id>", methods=["GET"])

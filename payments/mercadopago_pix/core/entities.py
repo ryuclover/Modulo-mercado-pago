@@ -55,6 +55,7 @@ class SellerEntity:
 
     id: str
     name: str
+    external_id: Optional[str] = None  # id do médico no sistema chamador (ex.: Medicos.id)
     mp_user_id: Optional[str] = None
     access_token: Optional[str] = None
     refresh_token: Optional[str] = None
@@ -76,6 +77,7 @@ class SellerEntity:
         return {
             "id": self.id,
             "name": self.name,
+            "external_id": self.external_id,
             "mp_user_id": self.mp_user_id,
             "connected": self.connected,
             "active": self.active,

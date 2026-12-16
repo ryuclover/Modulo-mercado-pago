@@ -53,6 +53,11 @@ class SellerRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def get_by_external_id(self, external_id: str) -> SellerEntity:
+        """Levanta SellerNotFound."""
+        raise NotImplementedError
+
+    @abstractmethod
     def get_by_oauth_state(self, state: str) -> SellerEntity:
         """Levanta SellerNotFound."""
         raise NotImplementedError

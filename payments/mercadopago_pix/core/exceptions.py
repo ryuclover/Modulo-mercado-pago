@@ -24,6 +24,12 @@ class SellerNotFound(PaymentException):
         super().__init__(f"Médico {seller_id} não encontrado", "SELLER_NOT_FOUND", 404)
 
 
+class SellerAlreadyExists(PaymentException):
+    def __init__(self, external_id: str, seller_id: str):
+        super().__init__(f"Já existe médico com external_id {external_id}", "SELLER_ALREADY_EXISTS", 409)
+        self.seller_id = seller_id
+
+
 class InvalidPaymentData(PaymentException):
     def __init__(self, message: str):
         super().__init__(message, "INVALID_PAYMENT_DATA", 400)

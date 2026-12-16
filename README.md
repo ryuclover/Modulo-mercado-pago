@@ -65,8 +65,8 @@ Todas as rotas exigem `X-API-Key`, **exceto** `/webhook` (assinatura do Mercado 
 
 | Método | Rota | |
 |---|---|---|
-| POST | `/payments/pix/sellers` | `{"name": "...", "fee_percent": 4.5}` (fee opcional). Devolve `authorization_url` |
-| GET | `/payments/pix/sellers` · `/sellers/{id}` | lista / detalhe (`connected`, `effective_fee_percent`; nunca expõe tokens) |
+| POST | `/payments/pix/sellers` | `{"name": "...", "external_id": "123", "fee_percent": 4.5}` (external_id e fee opcionais; `external_id` é o id do médico no sistema chamador e é único, repetido dá `409 SELLER_ALREADY_EXISTS`). Devolve `authorization_url` |
+| GET | `/payments/pix/sellers` · `/sellers/{id}` | lista / detalhe (`connected`, `effective_fee_percent`; nunca expõe tokens). `?external_id=123` filtra por médico |
 | PATCH | `/payments/pix/sellers/{id}` | `name`, `active`, `fee_percent` (`null` volta ao padrão) |
 | POST | `/payments/pix/sellers/{id}/authorize` | novo link para reconectar a conta |
 
@@ -81,12 +81,12 @@ Todas as rotas exigem `X-API-Key`, **exceto** `/webhook` (assinatura do Mercado 
   "payer_cpf": "529.982.247-25",
   "payer_email": "paciente@email.com",
   "payer_name": "Maria",
-  "seller_id": "uuid-do-medico",
+  "seller_external_id": "123",
   "external_reference": "ATENDIMENTO-123"
 }
 ```
 
-Só `amount`, `description` e `payer_cpf` são obrigatórios. Resposta (`201`):
+Só `amount`, `description` e `payer_cpf` são obrigatórios. O médico pode ser indicado por `seller_external_id` (o id dele no sistema chamador) ou por `seller_id` (uuid do serviço). Resposta (`201`):
 `id`, `payment_id`, `status` (`pending`), `copy_paste_code`/`qr_code` (Pix copia-e-cola),
 `qr_code_url`, `fee_percent`, `fee_amount`, `expires_at`.
 

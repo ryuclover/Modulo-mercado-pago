@@ -63,7 +63,13 @@ class PixPaymentService:
         external_reference: Optional[str] = None,
         seller_id: Optional[str] = None,
         metadata: Optional[dict] = None,
+        seller_external_id: Optional[str] = None,
     ) -> PixPaymentEntity:
+        if seller_external_id and not seller_id:
+            if self.seller_service is None:
+                raise InvalidPaymentData("Cobrança com médico não está habilitada neste módulo")
+            seller_id = self.seller_service.get_by_external_id(seller_external_id).id
+
         if amount <= 0 or amount < self.min_amount or amount > self.max_amount:
             raise InvalidPaymentData(f"Valor deve estar entre {self.min_amount} e {self.max_amount}")
 

@@ -225,6 +225,37 @@ class TestSellers(PixTestCase):
         )
         self.assertEqual(len(self.client.get("/payments/pix/sellers", headers=AUTH).get_json()["items"]), 1)
 
+    def test_external_id_lookup_and_uniqueness(self):
+        created = self.client.post(
+            "/payments/pix/sellers", json={"name": "Dr. Ext", "external_id": "42"}, headers=AUTH
+        ).get_json()
+        self.assertEqual(created["external_id"], "42")
+
+        found = self.client.get("/payments/pix/sellers?external_id=42", headers=AUTH).get_json()["items"]
+        self.assertEqual([s["id"] for s in found], [created["id"]])
+        self.assertEqual(self.client.get("/payments/pix/sellers?external_id=99", headers=AUTH).get_json()["items"], [])
+
+        dup = self.client.post("/payments/pix/sellers", json={"name": "Outro", "external_id": "42"}, headers=AUTH)
+        self.assertEqual(dup.status_code, 409)
+        self.assertEqual(dup.get_json()["code"], "SELLER_ALREADY_EXISTS")
+
+    def test_charge_by_seller_external_id(self):
+        created = self.client.post(
+            "/payments/pix/sellers", json={"name": "Dr. Ext", "external_id": "7"}, headers=AUTH
+        ).get_json()
+        state = created["authorization_url"].split("state=")[1].split("&")[0]
+        self.client.get(f"/payments/pix/sellers/oauth/callback?code=abc&state={state}")
+
+        body = {"amount": 100.0, "description": "Consulta", "payer_cpf": VALID_CPF, "seller_external_id": "7"}
+        ok = self.client.post("/payments/pix/", json={**body, "external_reference": "EXT-1"}, headers=AUTH)
+        self.assertEqual(ok.status_code, 201, ok.get_json())
+        self.assertEqual(ok.get_json()["seller_id"], created["id"])
+
+        missing = self.client.post(
+            "/payments/pix/", json={**body, "seller_external_id": "404", "external_reference": "EXT-2"}, headers=AUTH
+        )
+        self.assertEqual(missing.status_code, 404)
+
     def test_token_refreshed_when_close_to_expiry(self):
         seller_id = self.connect_seller()
         with self.app.app_context():

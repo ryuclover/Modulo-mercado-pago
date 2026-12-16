@@ -141,6 +141,12 @@ class SqlAlchemySellerRepository(SellerRepository):
             raise SellerNotFound(seller_id)
         return self._to_entity(model)
 
+    def get_by_external_id(self, external_id: str) -> SellerEntity:
+        model = PixSeller.query.filter_by(external_id=external_id).first()
+        if not model:
+            raise SellerNotFound(external_id)
+        return self._to_entity(model)
+
     def get_by_oauth_state(self, state: str) -> SellerEntity:
         model = PixSeller.query.filter_by(oauth_state=state).first()
         if not model:
@@ -160,6 +166,7 @@ class SqlAlchemySellerRepository(SellerRepository):
 
     def _fill(self, model: PixSeller, seller: SellerEntity) -> None:
         model.name = seller.name
+        model.external_id = seller.external_id
         model.mp_user_id = seller.mp_user_id
         model.access_token_enc = self.cipher.encrypt(seller.access_token)
         model.refresh_token_enc = self.cipher.encrypt(seller.refresh_token)
@@ -172,6 +179,7 @@ class SqlAlchemySellerRepository(SellerRepository):
         return SellerEntity(
             id=model.id,
             name=model.name,
+            external_id=model.external_id,
             mp_user_id=model.mp_user_id,
             access_token=self.cipher.decrypt(model.access_token_enc),
             refresh_token=self.cipher.decrypt(model.refresh_token_enc),

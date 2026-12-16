@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from .entities import SellerEntity
-from .exceptions import InvalidPaymentData, SellerNotFound
+from .exceptions import InvalidPaymentData, SellerAlreadyExists, SellerNotFound
 from .providers.base import OAuthProvider, OAuthTokens
 from .repositories.base import SellerRepository
 
@@ -58,15 +58,27 @@ class SellerService:
 
     # -- cadastro ---------------------------------------------------------
 
-    def create(self, name: str, fee_percent: Optional[float] = None) -> tuple[SellerEntity, str]:
+    def create(
+        self, name: str, fee_percent: Optional[float] = None, external_id: Optional[str] = None
+    ) -> tuple[SellerEntity, str]:
         """Cria o médico (ainda sem conta conectada) e devolve o link de autorização."""
         name = (name or "").strip()
         if not name:
             raise InvalidPaymentData("Nome do médico é obrigatório")
 
+        external_id = (external_id or "").strip() or None
+        if external_id:
+            try:
+                existing = self.repository.get_by_external_id(external_id)
+            except SellerNotFound:
+                pass
+            else:
+                raise SellerAlreadyExists(external_id, existing.id)
+
         seller = SellerEntity(
             id=str(uuid.uuid4()),
             name=name,
+            external_id=external_id,
             fee_percent=validate_fee_percent(fee_percent),
             oauth_state=secrets.token_urlsafe(24),
             created_at=_now(),
@@ -98,6 +110,9 @@ class SellerService:
 
     def get(self, seller_id: str) -> SellerEntity:
         return self.repository.get_by_id(seller_id)
+
+    def get_by_external_id(self, external_id: str) -> SellerEntity:
+        return self.repository.get_by_external_id(str(external_id))
 
     def list(self) -> list[SellerEntity]:
         return self.repository.list()

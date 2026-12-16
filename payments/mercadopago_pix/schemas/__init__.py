@@ -19,6 +19,9 @@ class CreatePixPaymentRequest(BaseModel):
     seller_id: Optional[str] = Field(
         default=None, max_length=36, description="Médico que recebe. Sem ele, cobra na conta da plataforma, sem taxa"
     )
+    seller_external_id: Optional[str] = Field(
+        default=None, max_length=64, description="Alternativa ao seller_id: o id do médico no sistema chamador"
+    )
     external_reference: Optional[str] = Field(
         default=None, max_length=255, description="Referência externa (pedido, transação, etc.)"
     )
@@ -86,6 +89,7 @@ class CreateSellerRequest(BaseModel):
     """Cadastro de médico. fee_percent omitido = usa o percentual padrão."""
 
     name: str = Field(..., min_length=1, max_length=255)
+    external_id: Optional[str] = Field(default=None, max_length=64)
     fee_percent: Optional[float] = Field(default=None, ge=0, le=50)
 
 
