@@ -92,6 +92,7 @@ Só `amount`, `description` e `payer_cpf` são obrigatórios. O médico pode ser
 
 - **Repetir a chamada com a mesma `external_reference`** (mesmo valor e médico, ainda aberta)
   devolve a mesma cobrança, sem cobrar duas vezes. Use a referência do atendimento.
+- `GET /payments/pix/?external_reference=XYZ` recupera a cobrança pela referência (útil se o chamador perder o id).
 - Também: `GET /payments/pix/`, `GET /payments/pix/{id}`, `POST /payments/pix/{id}/sync`.
 - Status: `pending`, `approved`, `cancelled` (inclui Pix expirado), `rejected`, `refunded`, ...
   Um status nunca regride (ex.: notificação atrasada de `pending` depois de `approved`).

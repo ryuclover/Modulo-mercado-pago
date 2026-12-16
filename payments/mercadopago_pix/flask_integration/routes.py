@@ -9,7 +9,7 @@ from typing import Optional
 from flask import Blueprint, jsonify, request
 from pydantic import ValidationError
 
-from ..core.exceptions import PaymentException, SellerNotFound
+from ..core.exceptions import PaymentException, PaymentNotFound, SellerNotFound
 from ..core.sellers import SellerService
 from ..core.services import PixPaymentService
 from ..core.webhook import WebhookProcessor
@@ -97,6 +97,15 @@ def create_pix_blueprint(
     @require_api_key
     @handled
     def list_payments():
+        reference = request.args.get("external_reference")
+        if reference:
+            try:
+                found = [service.get_payment_by_external_reference(reference)]
+            except PaymentNotFound:
+                found = []
+            items = [PixPaymentResponse.model_validate(p).model_dump() for p in found]
+            return jsonify({"items": items, "total": len(items), "page": 1, "per_page": len(items) or 1}), 200
+
         page = request.args.get("page", 1, type=int)
         per_page = min(request.args.get("per_page", 20, type=int), 100)
         status = request.args.get("status", type=str)

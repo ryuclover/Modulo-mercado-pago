@@ -326,6 +326,13 @@ class TestCharges(PixTestCase):
         different = self.charge(seller_id, ref="RETRY", amount=999.0)
         self.assertEqual(different.status_code, 400)
 
+    def test_lookup_by_external_reference(self):
+        created = self.charge(None, ref="LOOKUP-1").get_json()
+        found = self.client.get("/payments/pix/?external_reference=LOOKUP-1", headers=AUTH).get_json()
+        self.assertEqual([i["id"] for i in found["items"]], [created["id"]])
+        empty = self.client.get("/payments/pix/?external_reference=NAO-EXISTE", headers=AUTH).get_json()
+        self.assertEqual(empty["items"], [])
+
     def test_invalid_inputs(self):
         self.assertEqual(self.client.post("/payments/pix/", json={}, headers=AUTH).status_code, 400)
         bad_cpf = self.client.post(
