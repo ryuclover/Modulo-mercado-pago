@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Optional, Tuple
 
-from ..entities import PixPaymentEntity
+from ..entities import PixPaymentEntity, SellerEntity
 
 
 class PaymentRepository(ABC):
@@ -22,6 +21,11 @@ class PaymentRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def get_by_provider_payment_id(self, provider_payment_id: str) -> PixPaymentEntity:
+        """Busca pelo id do pagamento no provedor (usado pelo webhook)."""
+        raise NotImplementedError
+
+    @abstractmethod
     def list(
         self,
         page: int = 1,
@@ -33,4 +37,30 @@ class PaymentRepository(ABC):
 
     @abstractmethod
     def update(self, payment: PixPaymentEntity) -> PixPaymentEntity:
+        raise NotImplementedError
+
+
+class SellerRepository(ABC):
+    """Interface de repositório para médicos (recebedores)."""
+
+    @abstractmethod
+    def save(self, seller: SellerEntity) -> SellerEntity:
+        raise NotImplementedError
+
+    @abstractmethod
+    def get_by_id(self, seller_id: str) -> SellerEntity:
+        """Levanta SellerNotFound."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def get_by_oauth_state(self, state: str) -> SellerEntity:
+        """Levanta SellerNotFound."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def list(self) -> list[SellerEntity]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def update(self, seller: SellerEntity) -> SellerEntity:
         raise NotImplementedError

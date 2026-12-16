@@ -3,6 +3,8 @@
 from datetime import datetime, timezone
 from typing import Optional
 
+from ..core.exceptions import InvalidPaymentData
+from ..core.validators import normalize_cpf
 from pydantic import BaseModel, EmailStr, Field, field_validator, field_serializer, ConfigDict
 
 
@@ -11,11 +13,23 @@ class CreatePixPaymentRequest(BaseModel):
 
     amount: float = Field(..., gt=0, description="Valor em reais (deve ser > 0)")
     description: str = Field(..., min_length=1, max_length=500, description="Descrição da cobrança")
-    payer_email: EmailStr = Field(..., description="Email do pagador")
+    payer_cpf: str = Field(..., description="CPF do pagador (com ou sem máscara)")
+    payer_email: Optional[EmailStr] = Field(default=None, description="Email do pagador (usa o padrão do módulo se omitido)")
+    payer_name: Optional[str] = Field(default=None, max_length=100, description="Nome do pagador")
+    seller_id: Optional[str] = Field(
+        default=None, max_length=36, description="Médico que recebe. Sem ele, cobra na conta da plataforma, sem taxa"
+    )
     external_reference: Optional[str] = Field(
         default=None, max_length=255, description="Referência externa (pedido, transação, etc.)"
     )
     metadata: Optional[dict] = Field(default=None, description="Dados adicionais")
+
+    @field_validator("payer_cpf")
+    def validate_cpf(cls, v: str) -> str:
+        try:
+            return normalize_cpf(v)
+        except InvalidPaymentData as exc:
+            raise ValueError(exc.message)
 
     @field_validator("amount")
     def validate_amount(cls, v: float) -> float:
@@ -39,12 +53,16 @@ class PixPaymentResponse(BaseModel):
     qr_code_url: Optional[str] = None
     copy_paste_code: Optional[str] = None
     custom_metadata: Optional[dict] = None
+    seller_id: Optional[str] = None
+    fee_percent: float = 0.0
+    fee_amount: float = 0.0
+    expires_at: Optional[str | datetime] = None
     created_at: Optional[str | datetime] = None
     updated_at: Optional[str | datetime] = None
 
     model_config = ConfigDict(from_attributes=True)
 
-    @field_serializer("created_at", "updated_at")
+    @field_serializer("expires_at", "created_at", "updated_at")
     def serialize_datetime(self, value: Optional[str | datetime]) -> Optional[str]:
         """Serializa datetime para ISO-8601 string com sufixo Z (UTC)."""
         if value is None:
@@ -64,14 +82,16 @@ class PixPaymentListResponse(BaseModel):
     per_page: int
 
 
-class WebhookPaymentNotification(BaseModel):
-    """Schema para notificação de webhook do Mercado Pago."""
+class CreateSellerRequest(BaseModel):
+    """Cadastro de médico. fee_percent omitido = usa o percentual padrão."""
 
-    action: str
-    api_version: str
-    data: dict
-    id: str
-    live_mode: bool
-    type: str
-    user_id: int
-    date_created: str
+    name: str = Field(..., min_length=1, max_length=255)
+    fee_percent: Optional[float] = Field(default=None, ge=0, le=50)
+
+
+class UpdateSellerRequest(BaseModel):
+    """Só os campos enviados são alterados; fee_percent: null volta ao padrão."""
+
+    name: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    fee_percent: Optional[float] = Field(default=None, ge=0, le=50)
+    active: Optional[bool] = None

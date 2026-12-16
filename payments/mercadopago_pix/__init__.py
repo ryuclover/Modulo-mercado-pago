@@ -2,8 +2,9 @@
 
 from .flask_integration.module import FlaskPixPaymentModule
 from .providers import MercadoPagoProvider
+from .core.sellers import SellerService
 from .core.services import PixPaymentService
-from .models import PixPayment, db
+from .models import PixPayment, PixSeller, db
 from .config import PixPaymentConfig, MercadoPagoCredentials, PixModuleConfig
 
 PixPaymentModule = FlaskPixPaymentModule
@@ -13,7 +14,9 @@ __all__ = [
     "PixPaymentModule",
     "PixPaymentService",
     "MercadoPagoProvider",
+    "SellerService",
     "PixPayment",
+    "PixSeller",
     "db",
     "PixPaymentConfig",
     "MercadoPagoCredentials",

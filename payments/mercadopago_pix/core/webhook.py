@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import json
 import logging
+from typing import Mapping
 
-from .exceptions import PaymentProviderException, WebhookValidationError
+from .exceptions import PaymentNotFound
 from .providers.base import PaymentProvider
 from .services import PixPaymentService
 
@@ -11,51 +11,31 @@ logger = logging.getLogger(__name__)
 
 
 class WebhookProcessor:
-    """Processador independente de framework para webhooks de PIX."""
+    """Processa notificações de pagamento.
+
+    A notificação do Mercado Pago só avisa *qual* pagamento mudou; o status vem de uma
+    consulta à API, então nada do corpo da requisição é aceito como verdade.
+    """
 
     def __init__(self, service: PixPaymentService, provider: PaymentProvider):
         self.service = service
         self.provider = provider
 
-    def process_webhook(self, request_body: bytes, signature: str) -> dict:
-        webhook_data = self.provider.validate_webhook(request_body, signature)
+    def process_webhook(self, headers: Mapping[str, str], query: Mapping[str, str], body: bytes) -> dict:
+        event = self.provider.validate_webhook(headers, query, body)  # levanta WebhookValidationError
 
-        logger.info(f"Webhook recebido: {webhook_data.get('type')}")
+        logger.info("Webhook recebido: type=%s action=%s id=%s", event.type, event.action, event.resource_id)
 
-        payment_data = webhook_data.get("data", {})
-        payment_id = payment_data.get("id")
-        action = webhook_data.get("action")
+        if event.type != "payment" or not event.resource_id:
+            return {"success": True, "ignored": True, "message": f"Evento ignorado: {event.type}"}
 
-        if not payment_id:
-            raise WebhookValidationError("Webhook inválido: sem payment_id")
-
-        if action == "payment.created":
-            return self._handle_payment_created(payment_id, payment_data)
-        if action == "payment.updated":
-            return self._handle_payment_updated(payment_id, payment_data)
-
-        logger.warning(f"Ação não suportada: {action}")
-        return {"success": False, "message": f"Ação não suportada: {action}"}
-
-    def _handle_payment_created(self, payment_id: str, payment_data: dict) -> dict:
-        logger.info(f"Pagamento criado no provedor: {payment_id}")
-        return {"success": True, "message": "Pagamento recebido", "payment_id": payment_id}
-
-    def _handle_payment_updated(self, payment_id: str, payment_data: dict) -> dict:
         try:
-            status = payment_data.get("status")
-            status_detail = payment_data.get("status_detail")
+            payment = self.service.sync_by_provider_payment_id(event.resource_id)
+        except PaymentNotFound:
+            # A notificação pode chegar antes de gravarmos a cobrança. Para "updated"
+            # deixamos o erro subir (404) para o Mercado Pago tentar de novo.
+            if event.action == "payment.created":
+                return {"success": True, "ignored": True, "message": "Cobrança ainda não registrada"}
+            raise
 
-            provider_status = self.provider.map_status(status)
-            self.service.update_payment_status(
-                payment_id=payment_id,
-                new_status=provider_status,
-                metadata={"mercado_pago_status_detail": status_detail},
-            )
-
-            logger.info(f"Pagamento atualizado: {payment_id} -> {provider_status}")
-            return {"success": True, "message": "Pagamento atualizado", "payment_id": payment_id}
-
-        except Exception as e:
-            logger.error(f"Erro ao processar webhook {payment_id}: {str(e)}")
-            raise WebhookValidationError(f"Erro ao processar webhook: {str(e)}")
+        return {"success": True, "payment_id": payment.id, "status": payment.status}

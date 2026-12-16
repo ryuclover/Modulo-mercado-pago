@@ -111,6 +111,7 @@ def test_create():
         payment = service.create_payment(
             amount=99.99,
             description="Pagamento de Teste",
+            payer_cpf="52998224725",
             payer_email="teste@example.com",
             external_reference="TEST_001"
         )
@@ -167,7 +168,6 @@ def direct_test():
         'external_reference': 'TEST_' + uuid.uuid4().hex[:8].upper()
     }
     
-    print(f"DEBUG: Token in direct test: {token[:30]}...")
     
     r = requests.post('https://api.mercadopago.com/v1/payments', json=payload, headers=headers, timeout=20)
     print(f"DEBUG: Status: {r.status_code}")
@@ -179,23 +179,6 @@ def direct_test():
         return jsonify({"status": "error", "error": r.text}), r.status_code
 
 
-@app.route('/debug/token', methods=['GET'])
-def debug_token():
-    """Retorna o token carregado em tempo de execução."""
-    try:
-        from payments.mercadopago_pix.config import PixPaymentConfig
-
-        return jsonify({
-            "success": True,
-            "token": PixPaymentConfig.MERCADO_PAGO_ACCESS_TOKEN,
-            "webhook_secret": PixPaymentConfig.MERCADO_PAGO_WEBHOOK_SECRET,
-            "app_url": PixPaymentConfig.APP_URL,
-            "webhook_url": PixPaymentConfig.WEBHOOK_URL,
-        }), 200
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
-
-
 @app.route('/debug/create-pix-500', methods=['GET'])
 def debug_create_pix_500():
     """Cria um pagamento PIX de R$500 e retorna o QR Code."""
@@ -204,6 +187,7 @@ def debug_create_pix_500():
         payment = service.create_payment(
             amount=500.00,
             description="Pagamento teste - R$500",
+            payer_cpf="52998224725",
             payer_email="cliente_teste@example.com",
             external_reference=f"DEBUG_500_{uuid.uuid4().hex[:8].upper()}",
         )
@@ -264,6 +248,9 @@ def debug_pix_form():
             <label for="email">Email do pagador</label>
             <input id="email" type="email" value="cliente_teste@example.com" />
 
+            <label for="cpf">CPF do pagador</label>
+            <input id="cpf" type="text" value="529.982.247-25" />
+
             <button id="submit">Gerar QR Code</button>
 
             <div id="result" class="result" style="display:none;">
@@ -294,6 +281,8 @@ def debug_pix_form():
         </div>
 
         <script>
+            // Página de TESTE local: não exponha a API key assim em produção.
+            const PIX_API_KEY = {{ api_key|tojson }};
             const button = document.getElementById('submit');
             button.addEventListener('click', async () => {
                 const amount = parseFloat(document.getElementById('amount').value);
@@ -322,10 +311,12 @@ def debug_pix_form():
                 try {
                     const response = await fetch('/payments/pix/', {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
+                        headers: { 'Content-Type': 'application/json', 'X-API-Key': PIX_API_KEY },
+
                         body: JSON.stringify({
                             amount,
                             description,
+                            payer_cpf: document.getElementById('cpf').value,
                             payer_email,
                             external_reference: `WEB_UI_${Date.now()}`
                         })
@@ -363,7 +354,7 @@ def debug_pix_form():
     </body>
     </html>
     """
-    return render_template_string(html)
+    return render_template_string(html, api_key=os.getenv('PIX_API_KEY', ''))
 
 
 @app.route('/test-list', methods=['GET'])

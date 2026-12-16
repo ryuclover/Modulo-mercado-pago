@@ -1,246 +1,378 @@
-"""Testes unitários para o módulo PIX."""
+"""Testes do módulo PIX (split por médico via Mercado Pago).
 
+O HTTP do Mercado Pago é simulado; todo o resto (Flask, SQLAlchemy, cifra de tokens,
+assinatura de webhook) roda de verdade.
+"""
+
+import hashlib
+import hmac
+import tempfile
 import unittest
-import uuid
-from flask import Flask
-from unittest.mock import MagicMock
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
 
-from payments.mercadopago_pix.exceptions import (
-    InvalidPaymentData,
-    PaymentNotFound,
-    WebhookValidationError,
-)
+from cryptography.fernet import Fernet
+from flask import Flask
+
+from payments.mercadopago_pix.core.config import MercadoPagoCredentials, PixModuleConfig
+from payments.mercadopago_pix.core.exceptions import InvalidPaymentData
+from payments.mercadopago_pix.core.validators import compute_fee, normalize_cpf
 from payments.mercadopago_pix.flask_integration.module import FlaskPixPaymentModule
-from payments.mercadopago_pix.models import db
-from payments.mercadopago_pix.providers import PaymentResponse
+from payments.mercadopago_pix.models import PixSeller, db
+from payments.mercadopago_pix.providers import MercadoPagoProvider
 from payments.mercadopago_pix.schemas import CreatePixPaymentRequest
 from payments.mercadopago_pix.utils import format_currency, validate_email
-from payments.mercadopago_pix.core.repositories.base import PaymentRepository
-from payments.mercadopago_pix.core.services import PixPaymentService
+
+VALID_CPF = "529.982.247-25"
+API_KEY = "test-api-key"
+WEBHOOK_SECRET = "webhook-secret"
+AUTH = {"X-API-Key": API_KEY}
+MODULE = "payments.mercadopago_pix.providers.mercadopago.requests"
 
 
-class InMemoryPaymentRepository(PaymentRepository):
+class FakeResponse:
+    def __init__(self, status_code=201, data=None):
+        self.status_code = status_code
+        self._data = data if data is not None else {}
+        self.text = str(self._data)
+
+    def json(self):
+        return self._data
+
+
+class FakeMercadoPago:
+    """Simula a API: guarda as chamadas e devolve respostas configuráveis."""
+
     def __init__(self):
-        self._storage = {}
+        self.calls = []
+        self.payment_status = "pending"
+        self._next_id = 1000
 
-    def save(self, payment):
-        self._storage[payment.id] = payment
-        return payment
+    def request(self, method, url, json=None, headers=None, timeout=None):
+        self.calls.append({"method": method, "url": url, "json": json, "headers": headers})
+        if method == "POST" and url.endswith("/payments"):
+            self._next_id += 1
+            return FakeResponse(
+                201,
+                {
+                    "id": self._next_id,
+                    "status": "pending",
+                    "point_of_interaction": {
+                        "transaction_data": {"qr_code": "000201PIXCOPIAECOLA", "ticket_url": "https://mp/ticket"}
+                    },
+                },
+            )
+        if method == "GET" and "/payments/" in url:
+            return FakeResponse(200, {"id": int(url.rsplit("/", 1)[1]), "status": self.payment_status, "status_detail": "x"})
+        return FakeResponse(404, {})
 
-    def get_by_id(self, payment_id):
-        payment = self._storage.get(payment_id)
-        if not payment:
-            raise PaymentNotFound(payment_id)
-        return payment
-
-    def get_by_external_reference(self, external_reference):
-        for payment in self._storage.values():
-            if payment.external_reference == external_reference:
-                return payment
-        raise PaymentNotFound(external_reference)
-
-    def list(self, page=1, per_page=20, status=None, email=None):
-        items = list(self._storage.values())
-        if status is not None:
-            items = [p for p in items if p.status == status]
-        if email is not None:
-            items = [p for p in items if p.payer_email == email]
-
-        total = len(items)
-        start = (page - 1) * per_page
-        end = start + per_page
-        return items[start:end], total
-
-    def update(self, payment):
-        if payment.id not in self._storage:
-            raise PaymentNotFound(payment.id)
-        self._storage[payment.id] = payment
-        return payment
-
-
-class TestPixModuleFullFlow(unittest.TestCase):
-    """Teste único que valida o fluxo completo do módulo PIX."""
-
-    def test_full_pix_module_flow(self):
-        # Exceções básicas
-        exc = PaymentNotFound("123")
-        self.assertEqual(exc.code, "PAYMENT_NOT_FOUND")
-        self.assertEqual(exc.status_code, 404)
-
-        exc = InvalidPaymentData("Erro de validação")
-        self.assertEqual(exc.code, "INVALID_PAYMENT_DATA")
-        self.assertEqual(exc.status_code, 400)
-
-        exc = WebhookValidationError("Assinatura inválida")
-        self.assertEqual(exc.code, "WEBHOOK_VALIDATION_ERROR")
-        self.assertEqual(exc.status_code, 401)
-
-        # Validação de schemas
-        data = {
-            "amount": 100.50,
-            "description": "Descrição",
-            "payer_email": "test@example.com",
-        }
-        request = CreatePixPaymentRequest(**data)
-        self.assertEqual(request.amount, 100.50)
-        self.assertEqual(request.description, "Descrição")
-
-        with self.assertRaises(ValueError):
-            CreatePixPaymentRequest(**{
-                "amount": -100.00,
-                "description": "Descrição",
-                "payer_email": "test@example.com",
-            })
-
-        with self.assertRaises(ValueError):
-            CreatePixPaymentRequest(**{
-                "amount": 100.00,
-                "description": "Descrição",
-                "payer_email": "invalid-email",
-            })
-
-        # Utilitários
-        self.assertTrue(validate_email("test@example.com"))
-        self.assertTrue(validate_email("user.name+tag@example.co.uk"))
-        self.assertFalse(validate_email("invalid"))
-        self.assertFalse(validate_email("@example.com"))
-        self.assertFalse(validate_email("test@.com"))
-        self.assertEqual(format_currency(100.50), "R$ 100,50")
-        self.assertEqual(format_currency(1000.00), "R$ 1.000,00")
-        self.assertEqual(format_currency(0.01), "R$ 0,01")
-
-        # Serviço com provider falso (mock)
-        provider = MagicMock()
-        provider.create_payment.return_value = PaymentResponse(
-            payment_id="mp_123",
-            status="pending",
-            qr_code="000201...",
-            copy_paste_code="pix_123",
-            metadata={"mercado_pago_id": 123},
-        )
-        provider.get_payment.return_value = PaymentResponse(
-            payment_id="mp_123",
-            status="approved",
-            qr_code="000201...",
-            copy_paste_code="pix_123",
-            metadata={"mercado_pago_id": 123},
+    def post(self, url, json=None, timeout=None):
+        self.calls.append({"method": "POST", "url": url, "json": json, "headers": None})
+        grant = (json or {}).get("grant_type")
+        n = len(self.calls)
+        return FakeResponse(
+            200,
+            {
+                "access_token": f"seller-token-{n}",
+                "refresh_token": f"seller-refresh-{n}",
+                "expires_in": 15552000 if grant == "authorization_code" else 15552000,
+                "user_id": 777,
+            },
         )
 
-        repository = InMemoryPaymentRepository()
-        service = PixPaymentService(provider=provider, repository=repository)
 
-        payment = service.create_payment(
-            amount=150.00,
-            description="Pagamento de teste",
-            payer_email="cliente@test.com",
-            external_reference="TEST_REF_001",
-            metadata={"order_id": 1},
+def sign(secret, data_id, request_id="req-1", ts="1700000000"):
+    manifest = f"id:{data_id};request-id:{request_id};ts:{ts};"
+    v1 = hmac.new(secret.encode(), manifest.encode(), hashlib.sha256).hexdigest()
+    return {"x-signature": f"ts={ts},v1={v1}", "x-request-id": request_id}
+
+
+class PixTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.app = Flask(__name__)
+        self.app.config["SQLALCHEMY_DATABASE_URI"] = f"sqlite:///{Path(self.tmp.name) / 'pix.db'}"
+        self.app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+
+        self.fake = FakeMercadoPago()
+        patcher = patch(MODULE)
+        self.requests_mock = patcher.start()
+        self.requests_mock.request.side_effect = self.fake.request
+        self.requests_mock.post.side_effect = self.fake.post
+        self.requests_mock.RequestException = Exception
+        self.addCleanup(patcher.stop)
+
+        credentials = MercadoPagoCredentials(
+            webhook_secret=WEBHOOK_SECRET,
+            access_token="platform-token",
+            client_id="app-id",
+            client_secret="app-secret",
+            redirect_uri="https://pix.example.com/payments/pix/sellers/oauth/callback",
+            notification_url="https://pix.example.com/payments/pix/webhook",
         )
+        self.config = PixModuleConfig(
+            api_key=API_KEY,
+            encryption_key=Fernet.generate_key().decode(),
+            default_fee_percent=3.0,
+            default_payer_email="paciente@totem.local",
+        )
+        self.module = FlaskPixPaymentModule(
+            self.app, provider=MercadoPagoProvider(credentials), config=self.config
+        )
+        self.client = self.app.test_client()
+        self.addCleanup(self.tmp.cleanup)
 
-        self.assertEqual(payment.amount, 150.00)
-        self.assertEqual(payment.status, "pending")
-        self.assertEqual(payment.payment_id, "mp_123")
-        self.assertEqual(payment.custom_metadata, {"mercado_pago_id": 123})
+    def connect_seller(self, name="Dra. Teste", fee_percent=None):
+        body = {"name": name}
+        if fee_percent is not None:
+            body["fee_percent"] = fee_percent
+        created = self.client.post("/payments/pix/sellers", json=body, headers=AUTH)
+        self.assertEqual(created.status_code, 201, created.get_json())
+        state = created.get_json()["authorization_url"].split("state=")[1].split("&")[0]
+        callback = self.client.get(f"/payments/pix/sellers/oauth/callback?code=abc&state={state}")
+        self.assertEqual(callback.status_code, 200)
+        return created.get_json()["id"]
 
-        listed, total = service.list_payments(page=1, per_page=10)
-        self.assertEqual(total, 1)
-        self.assertEqual(listed[0].id, payment.id)
+    def charge(self, seller_id=None, amount=200.0, ref="REF-1", **extra):
+        body = {"amount": amount, "description": "Consulta", "payer_cpf": VALID_CPF, "external_reference": ref, **extra}
+        if seller_id:
+            body["seller_id"] = seller_id
+        return self.client.post("/payments/pix/", json=body, headers=AUTH)
 
-        loaded = service.get_payment(payment.id)
-        self.assertEqual(loaded.id, payment.id)
 
-        synced = service.sync_payment_status(payment.id)
-        self.assertEqual(synced.status, "approved")
+class TestValidators(unittest.TestCase):
+    def test_cpf(self):
+        self.assertEqual(normalize_cpf("529.982.247-25"), "52998224725")
+        for bad in ("111.111.111-11", "529.982.247-24", "123", "", None):
+            with self.assertRaises(InvalidPaymentData):
+                normalize_cpf(bad)
 
+    def test_fee(self):
+        self.assertEqual(compute_fee(200.00, 3.0), 6.0)
+        self.assertEqual(compute_fee(150.50, 3.0), 4.52)  # 4,515 arredonda para cima
+        self.assertEqual(compute_fee(0.10, 3.0), 0.01)  # nunca abaixo de 1 centavo
+        self.assertEqual(compute_fee(100.0, 0), 0.0)
         with self.assertRaises(InvalidPaymentData):
-            service.create_payment(
-                amount=150.00,
-                description="Pagamento de teste",
-                payer_email="cliente@test.com",
-                external_reference="TEST_REF_001",
-            )
+            compute_fee(0.01, 50.0)  # taxa consumiria o valor inteiro
+        with self.assertRaises(InvalidPaymentData):
+            compute_fee(100.0, 100.0)
 
-        # Valida registro de blueprint no Flask e rota de criação
-        app = Flask(__name__)
-        app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///:memory:"
-        app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+    def test_schema_and_utils(self):
+        ok = CreatePixPaymentRequest(amount=100.5, description="x", payer_cpf=VALID_CPF)
+        self.assertEqual(ok.payer_cpf, "52998224725")
+        with self.assertRaises(ValueError):
+            CreatePixPaymentRequest(amount=-1, description="x", payer_cpf=VALID_CPF)
+        with self.assertRaises(ValueError):
+            CreatePixPaymentRequest(amount=1, description="x", payer_cpf="000")
+        self.assertTrue(validate_email("a@b.com"))
+        self.assertEqual(format_currency(1000.0), "R$ 1.000,00")
 
-        module = FlaskPixPaymentModule(app, provider=provider, repository=repository)
 
-        with app.test_client() as client:
-            result = client.post(
-                "/payments/pix/",
-                json={
-                    "amount": 200.00,
-                    "description": "Teste rota",
-                    "payer_email": "rota@test.com",
-                    "external_reference": f"TEST_ROUTE_{uuid.uuid4().hex[:8]}",
-                },
-            )
-            self.assertEqual(result.status_code, 201)
-            body = result.get_json()
-            self.assertEqual(body["status"], "pending")
-            self.assertIn("qr_code", body)
+class TestConfig(unittest.TestCase):
+    def test_api_key_and_encryption_key_required(self):
+        from payments.mercadopago_pix.core.exceptions import ConfigurationError
 
-            missing = client.post("/payments/pix/", json={})
-            self.assertEqual(missing.status_code, 400)
+        provider = MercadoPagoProvider(MercadoPagoCredentials(webhook_secret="s"))
+        with self.assertRaises(ConfigurationError):
+            FlaskPixPaymentModule(Flask("a"), provider=provider, config=PixModuleConfig())
+        with self.assertRaises(ConfigurationError):
+            FlaskPixPaymentModule(Flask("b"), provider=provider, config=PixModuleConfig(api_key="k"))
 
-    def test_global_integration_flow(self):
-        provider = MagicMock()
-        provider.create_payment.return_value = PaymentResponse(
-            payment_id="mp_456",
-            status="pending",
-            qr_code="000201...",
-            copy_paste_code="pix_456",
-            metadata={"order_id": 456},
+
+class TestSellers(PixTestCase):
+    def test_requires_api_key(self):
+        self.assertEqual(self.client.get("/payments/pix/sellers").status_code, 401)
+        self.assertEqual(self.client.get("/payments/pix/", headers={"X-API-Key": "errada"}).status_code, 401)
+        self.assertEqual(self.charge().status_code, 201)
+
+    def test_oauth_flow_and_encrypted_tokens(self):
+        seller_id = self.connect_seller()
+
+        info = self.client.get(f"/payments/pix/sellers/{seller_id}", headers=AUTH).get_json()
+        self.assertTrue(info["connected"])
+        self.assertEqual(info["mp_user_id"], "777")
+        self.assertNotIn("access_token", info)
+        self.assertEqual(info["effective_fee_percent"], 3.0)
+
+        # No banco o token está cifrado, nunca em texto puro
+        with self.app.app_context():
+            row = db.session.get(PixSeller, seller_id)
+            self.assertNotIn("seller-token", row.access_token_enc)
+            self.assertIsNone(row.oauth_state)  # state de uso único
+
+        oauth_call = next(c for c in self.fake.calls if c["url"].endswith("/oauth/token"))
+        self.assertEqual(oauth_call["json"]["grant_type"], "authorization_code")
+        self.assertEqual(oauth_call["json"]["code"], "abc")
+
+    def test_state_is_single_use_and_invalid_state_rejected(self):
+        created = self.client.post("/payments/pix/sellers", json={"name": "X"}, headers=AUTH).get_json()
+        state = created["authorization_url"].split("state=")[1].split("&")[0]
+        self.assertEqual(self.client.get(f"/payments/pix/sellers/oauth/callback?code=c&state={state}").status_code, 200)
+        self.assertEqual(self.client.get(f"/payments/pix/sellers/oauth/callback?code=c&state={state}").status_code, 400)
+        self.assertEqual(self.client.get("/payments/pix/sellers/oauth/callback?code=c&state=forjado").status_code, 400)
+
+    def test_fee_configurable_per_seller(self):
+        seller_id = self.connect_seller()
+        patched = self.client.patch(f"/payments/pix/sellers/{seller_id}", json={"fee_percent": 5}, headers=AUTH)
+        self.assertEqual(patched.get_json()["effective_fee_percent"], 5.0)
+
+        reset = self.client.patch(f"/payments/pix/sellers/{seller_id}", json={"fee_percent": None}, headers=AUTH)
+        self.assertEqual(reset.get_json()["effective_fee_percent"], 3.0)
+
+        self.assertEqual(
+            self.client.patch(f"/payments/pix/sellers/{seller_id}", json={"fee_percent": 80}, headers=AUTH).status_code, 400
         )
-        provider.get_payment.return_value = PaymentResponse(
-            payment_id="mp_456",
-            status="approved",
-            qr_code="000201...",
-            copy_paste_code="pix_456",
-            metadata={"order_id": 456},
+        self.assertEqual(len(self.client.get("/payments/pix/sellers", headers=AUTH).get_json()["items"]), 1)
+
+    def test_token_refreshed_when_close_to_expiry(self):
+        seller_id = self.connect_seller()
+        with self.app.app_context():
+            row = db.session.get(PixSeller, seller_id)
+            row.token_expires_at = datetime.now(timezone.utc) + timedelta(days=1)
+            db.session.commit()
+
+        self.assertEqual(self.charge(seller_id).status_code, 201)
+
+        calls = self.fake.calls
+        first_grant = next(c for c in calls if c["json"] and c["json"].get("grant_type") == "authorization_code")
+        refresh = next(c for c in calls if c["json"] and c["json"].get("grant_type") == "refresh_token")
+        # o refresh usa o refresh_token recebido na conexão (o token de acesso não é reaproveitado)
+        self.assertTrue(refresh["json"]["refresh_token"].startswith("seller-refresh-"))
+        self.assertGreater(calls.index(refresh), calls.index(first_grant))
+
+        # e a cobrança sai com o token NOVO, devolvido pela renovação
+        payment_call = next(c for c in calls if c["url"].endswith("/payments") and c["method"] == "POST")
+        self.assertGreater(calls.index(payment_call), calls.index(refresh))
+        refreshed_token = f"seller-token-{calls.index(refresh) + 1}"
+        self.assertEqual(payment_call["headers"]["Authorization"], f"Bearer {refreshed_token}")
+
+
+class TestCharges(PixTestCase):
+    def payment_call(self):
+        return [c for c in self.fake.calls if c["url"].endswith("/payments") and c["method"] == "POST"][-1]
+
+    def test_split_goes_to_seller_with_fee_and_idempotency(self):
+        seller_id = self.connect_seller(fee_percent=5)
+        response = self.charge(seller_id, amount=200.0)
+        self.assertEqual(response.status_code, 201, response.get_json())
+        body = response.get_json()
+
+        self.assertEqual(body["fee_percent"], 5.0)
+        self.assertEqual(body["fee_amount"], 10.0)
+        self.assertEqual(body["seller_id"], seller_id)
+        self.assertEqual(body["copy_paste_code"], "000201PIXCOPIAECOLA")
+        self.assertIsNotNone(body["expires_at"])
+
+        call = self.payment_call()
+        self.assertEqual(call["json"]["application_fee"], 10.0)
+        self.assertEqual(call["json"]["payer"]["identification"], {"type": "CPF", "number": "52998224725"})
+        self.assertEqual(call["json"]["payer"]["email"], "paciente@totem.local")
+        self.assertIn("date_of_expiration", call["json"])
+        self.assertIn("X-Idempotency-Key", call["headers"])
+        self.assertIn("seller-token", call["headers"]["Authorization"])
+
+    def test_default_fee_applies_when_seller_has_none(self):
+        seller_id = self.connect_seller()
+        self.assertEqual(self.charge(seller_id, amount=100.0).get_json()["fee_amount"], 3.0)
+
+    def test_platform_account_has_no_fee(self):
+        response = self.charge(None)
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.get_json()["fee_amount"], 0.0)
+        call = self.payment_call()
+        self.assertNotIn("application_fee", call["json"])
+        self.assertIn("platform-token", call["headers"]["Authorization"])
+
+    def test_retry_with_same_reference_returns_same_charge(self):
+        seller_id = self.connect_seller()
+        first = self.charge(seller_id, ref="RETRY").get_json()
+        calls_before = len(self.fake.calls)
+        second = self.charge(seller_id, ref="RETRY").get_json()
+        self.assertEqual(first["id"], second["id"])
+        self.assertEqual(len(self.fake.calls), calls_before)  # nem chamou o Mercado Pago de novo
+
+        different = self.charge(seller_id, ref="RETRY", amount=999.0)
+        self.assertEqual(different.status_code, 400)
+
+    def test_invalid_inputs(self):
+        self.assertEqual(self.client.post("/payments/pix/", json={}, headers=AUTH).status_code, 400)
+        bad_cpf = self.client.post(
+            "/payments/pix/", json={"amount": 10, "description": "x", "payer_cpf": "111.111.111-11"}, headers=AUTH
+        )
+        self.assertEqual(bad_cpf.status_code, 400)
+        self.assertEqual(self.charge("nao-existe").status_code, 404)
+
+    def test_seller_not_connected_or_inactive_cannot_be_charged(self):
+        pending = self.client.post("/payments/pix/sellers", json={"name": "Sem conta"}, headers=AUTH).get_json()
+        self.assertEqual(self.charge(pending["id"]).status_code, 400)
+
+        seller_id = self.connect_seller()
+        self.client.patch(f"/payments/pix/sellers/{seller_id}", json={"active": False}, headers=AUTH)
+        self.assertEqual(self.charge(seller_id, ref="INATIVO").status_code, 400)
+
+
+class TestWebhook(PixTestCase):
+    def notify(self, data_id, headers=None, action="payment.updated", type_="payment"):
+        return self.client.post(
+            f"/payments/pix/webhook?data.id={data_id}&type={type_}",
+            json={"action": action, "type": type_, "data": {"id": str(data_id)}},
+            headers=headers if headers is not None else sign(WEBHOOK_SECRET, data_id),
         )
 
-        repository = InMemoryPaymentRepository()
+    def test_approved_via_webhook_uses_seller_token_and_api_status(self):
+        seller_id = self.connect_seller()
+        created = self.charge(seller_id).get_json()
+        provider_id = created["payment_id"]
 
-        app = Flask(__name__)
-        app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///:memory:"
-        app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+        self.fake.payment_status = "approved"
+        response = self.notify(provider_id)
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json()["status"], "approved")
 
-        module = FlaskPixPaymentModule(app, provider=provider, repository=repository)
+        get_call = [c for c in self.fake.calls if c["method"] == "GET"][-1]
+        self.assertIn("seller-token", get_call["headers"]["Authorization"])
 
-        with app.test_client() as client:
-            create_response = client.post(
-                "/payments/pix/",
-                json={
-                    "amount": 250.00,
-                    "description": "Fluxo global",
-                    "payer_email": "global@test.com",
-                    "external_reference": "GLOBAL_REF_001",
-                },
-            )
-            self.assertEqual(create_response.status_code, 201)
-            created = create_response.get_json()
-            self.assertEqual(created["status"], "pending")
-            self.assertIn("qr_code", created)
+        shown = self.client.get(f"/payments/pix/{created['id']}", headers=AUTH).get_json()
+        self.assertEqual(shown["status"], "approved")
+        self.assertEqual(shown["custom_metadata"]["status_detail"], "x")
 
-            list_response = client.get("/payments/pix/?page=1&per_page=10")
-            self.assertEqual(list_response.status_code, 200)
-            list_body = list_response.get_json()
-            self.assertEqual(list_body["total"], 1)
-            self.assertEqual(list_body["items"][0]["external_reference"], "GLOBAL_REF_001")
+    def test_rejects_bad_or_missing_signature(self):
+        created = self.charge().get_json()
+        pid = created["payment_id"]
+        self.assertEqual(self.notify(pid, headers={}).status_code, 401)
+        self.assertEqual(self.notify(pid, headers=sign("segredo-errado", pid)).status_code, 401)
+        # assinatura válida para outro id não vale para este
+        self.assertEqual(self.notify(pid, headers=sign(WEBHOOK_SECRET, "999")).status_code, 401)
+        self.assertEqual(self.client.get(f"/payments/pix/{created['id']}", headers=AUTH).get_json()["status"], "pending")
 
-            payment_id = created["id"]
-            sync_response = client.post(f"/payments/pix/{payment_id}/sync")
-            self.assertEqual(sync_response.status_code, 200)
-            sync_body = sync_response.get_json()
-            self.assertEqual(sync_body["status"], "approved")
+    def test_body_status_is_never_trusted(self):
+        created = self.charge().get_json()
+        pid = created["payment_id"]
+        forged = self.client.post(
+            f"/payments/pix/webhook?data.id={pid}",
+            json={"action": "payment.updated", "type": "payment", "data": {"id": pid, "status": "approved"}},
+            headers=sign(WEBHOOK_SECRET, pid),
+        )
+        self.assertEqual(forged.get_json()["status"], "pending")  # quem manda é a API do Mercado Pago
 
-            show_response = client.get(f"/payments/pix/{payment_id}")
-            self.assertEqual(show_response.status_code, 200)
-            show_body = show_response.get_json()
-            self.assertEqual(show_body["status"], "approved")
+    def test_late_pending_does_not_revert_approved(self):
+        created = self.charge().get_json()
+        pid = created["payment_id"]
+        self.fake.payment_status = "approved"
+        self.notify(pid)
+        self.fake.payment_status = "pending"
+        self.assertEqual(self.notify(pid).get_json()["status"], "approved")
+
+    def test_unknown_payment_and_other_topics(self):
+        # "updated" de cobrança desconhecida: 404 para o Mercado Pago tentar de novo
+        self.assertEqual(self.notify(424242).status_code, 404)
+        # "created" que chegou antes de gravarmos: confirma sem erro
+        self.assertEqual(self.notify(424242, action="payment.created").status_code, 200)
+        # outros tipos são ignorados com 200 (evita retentativas inúteis)
+        ignored = self.notify(1, type_="merchant_order", headers=sign(WEBHOOK_SECRET, 1))
+        self.assertEqual(ignored.status_code, 200)
+        self.assertTrue(ignored.get_json()["ignored"])
 
 
 if __name__ == "__main__":

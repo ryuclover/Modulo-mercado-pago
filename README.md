@@ -1,263 +1,116 @@
-# Módulo de Pagamentos PIX - Mercado Pago
+# Módulo de Pagamentos PIX — Mercado Pago (split por médico)
 
-Módulo Flask **100% desacoplado e reutilizável** para integração de pagamentos PIX via Mercado Pago. Segue rigorosamente SOLID e Hexagonal Architecture.
+Serviço Flask separado que gera cobranças Pix **direto na conta do médico**, retendo uma
+porcentagem para a plataforma. Quem chama é o backend (clinics/totem) com uma API key.
 
-## 🚀 Quick Start
+```
+paciente paga o Pix ──► conta do médico (Mercado Pago)
+                         └─ application_fee ──► conta da plataforma
+```
 
-### 1. Instalar
+O dinheiro nunca passa pela nossa conta: o Mercado Pago divide no momento do pagamento
+(modelo marketplace, `application_fee`). A tarifa do próprio Mercado Pago sobre o Pix é
+descontada do médico.
+
+## Como funciona
+
+1. **Cadastro do médico** (equipe Timesaver, via clinics): `POST /payments/pix/sellers` devolve um
+   `authorization_url`. O médico abre o link, entra no Mercado Pago e autoriza o app. O Mercado
+   Pago redireciona para `/payments/pix/sellers/oauth/callback`, e o módulo guarda os tokens
+   **cifrados** e renova sozinho antes de vencerem.
+2. **Cobrança**: `POST /payments/pix/` com `seller_id` devolve o Pix copia-e-cola (`copy_paste_code`).
+   O totem gera o QR a partir dele.
+3. **Pagamento**: o Mercado Pago chama `/payments/pix/webhook`. O módulo valida a assinatura,
+   consulta o status na API do Mercado Pago (o corpo da notificação não é confiável) e atualiza.
+   O totem consulta `GET /payments/pix/{id}` e segue o fluxo quando vier `approved`.
+
+## Configuração
+
 ```bash
 pip install -r requirements.txt
+cp .env.example .env   # preencha; cada variável está comentada
 ```
 
-### 2. Configurar
-```bash
-cp .env.example .env
-# Edite .env com suas credenciais do Mercado Pago
-```
+| Variável | Obrigatória | Para quê |
+|---|---|---|
+| `MERCADO_PAGO_WEBHOOK_SECRET` | sim | validar `x-signature` |
+| `MERCADO_PAGO_CLIENT_ID` / `_CLIENT_SECRET` / `_REDIRECT_URI` | para conectar médicos | OAuth |
+| `MERCADO_PAGO_NOTIFICATION_URL` | recomendada | onde o MP avisa os pagamentos |
+| `MERCADO_PAGO_ACCESS_TOKEN` | só em testes | cobrar na conta da plataforma (sem `seller_id`, **sem taxa**) |
+| `PIX_API_KEY` | sim | header `X-API-Key` das rotas |
+| `PIX_ENCRYPTION_KEY` | sim | cifra dos tokens dos médicos |
+| `PIX_DEFAULT_FEE_PERCENT` | não (3.0) | taxa padrão da plataforma, em % |
+| `PIX_TIMEOUT_MINUTES` | não (30) | validade do QR |
+| `PIX_DEFAULT_PAYER_EMAIL` | não | e-mail quando o paciente não tem |
 
-### 3. Usar em seu app Flask
 ```python
 from flask import Flask
 from payments.mercadopago_pix import PixPaymentModule
 
 app = Flask(__name__)
-app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///payments.db'
-
-pix = PixPaymentModule(app)  # ✅ Pronto!
-
-# Endpoints disponíveis em:
-# POST   /payments/pix/
-# GET    /payments/pix/
-# GET    /payments/pix/{id}
-# POST   /payments/pix/{id}/sync
-# POST   /payments/pix/webhook
+app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///payments.db"
+pix = PixPaymentModule(app)
 ```
 
-### 4. Testar
-```bash
-python -m unittest tests.test_module -q    # Testes unitários
-python run_debug_tests.py                  # Menu de debug
-```
+> As tabelas são criadas com `db.create_all()`; não há migração. Em um banco já existente da
+> versão anterior, `pix_payments` precisa das colunas novas (`seller_id`, `fee_percent`,
+> `fee_amount`, `expires_at`) e de `copy_paste_code` como TEXT.
 
-## 📚 API Endpoints
+## API
 
-### POST /payments/pix/ - Criar Pagamento
-```bash
-curl -X POST http://localhost:5000/payments/pix/ \
-  -H "Content-Type: application/json" \
-  -d '{
-    "amount": 150.50,
-    "description": "Compra de Produto X",
-    "payer_email": "cliente@email.com",
-    "external_reference": "PED123456"
-  }'
-```
+Todas as rotas exigem `X-API-Key`, **exceto** `/webhook` (assinatura do Mercado Pago) e
+`/sellers/oauth/callback` (aberta no navegador do médico, protegida por `state` de uso único).
 
-**Response (201):**
+### Médicos
+
+| Método | Rota | |
+|---|---|---|
+| POST | `/payments/pix/sellers` | `{"name": "...", "fee_percent": 4.5}` (fee opcional). Devolve `authorization_url` |
+| GET | `/payments/pix/sellers` · `/sellers/{id}` | lista / detalhe (`connected`, `effective_fee_percent`; nunca expõe tokens) |
+| PATCH | `/payments/pix/sellers/{id}` | `name`, `active`, `fee_percent` (`null` volta ao padrão) |
+| POST | `/payments/pix/sellers/{id}/authorize` | novo link para reconectar a conta |
+
+### Cobranças
+
+`POST /payments/pix/`
+
 ```json
 {
-  "id": "550e8400-e29b-41d4-a716-446655440000",
-  "payment_id": "123456789",
-  "amount": 150.50,
-  "status": "pending",
-  "qr_code": "00020126580014br.gov.bcb.pix...",
-  "copy_paste_code": "00020126580014br.gov.bcb.pix...",
-  "created_at": "2026-06-18T10:30:00"
+  "amount": 250.00,
+  "description": "Consulta - Dra. Fulana",
+  "payer_cpf": "529.982.247-25",
+  "payer_email": "paciente@email.com",
+  "payer_name": "Maria",
+  "seller_id": "uuid-do-medico",
+  "external_reference": "ATENDIMENTO-123"
 }
 ```
 
-### GET /payments/pix/ - Listar Pagamentos
+Só `amount`, `description` e `payer_cpf` são obrigatórios. Resposta (`201`):
+`id`, `payment_id`, `status` (`pending`), `copy_paste_code`/`qr_code` (Pix copia-e-cola),
+`qr_code_url`, `fee_percent`, `fee_amount`, `expires_at`.
+
+- **Repetir a chamada com a mesma `external_reference`** (mesmo valor e médico, ainda aberta)
+  devolve a mesma cobrança, sem cobrar duas vezes. Use a referência do atendimento.
+- Também: `GET /payments/pix/`, `GET /payments/pix/{id}`, `POST /payments/pix/{id}/sync`.
+- Status: `pending`, `approved`, `cancelled` (inclui Pix expirado), `rejected`, `refunded`, ...
+  Um status nunca regride (ex.: notificação atrasada de `pending` depois de `approved`).
+
+## Testes
+
 ```bash
-curl http://localhost:5000/payments/pix/?page=1&per_page=20&status=pending
+python -m pytest tests -q          # ou: python -m unittest tests.test_module
 ```
 
-### GET /payments/pix/{payment_id} - Obter Detalhes
-```bash
-curl http://localhost:5000/payments/pix/{payment_id}
-```
+O HTTP do Mercado Pago é simulado. **Ainda não foi validado contra o Mercado Pago real**
+(ver pendências abaixo). `example_app.py` e `run_debug_tests.py` servem para testar manualmente.
 
-### POST /payments/pix/{payment_id}/sync - Sincronizar Status
-```bash
-curl -X POST http://localhost:5000/payments/pix/{payment_id}/sync
-```
+## Pendências antes de produção
 
-### POST /payments/pix/webhook - Webhook do Mercado Pago
-Header obrigatório: `X-Signature`
-
-## 🏗️ Arquitetura
-
-```
-┌─────────────────────────────────┐
-│  Routes (Flask Blueprint)       │  ← HTTP handling
-└──────────┬──────────────────────┘
-           │
-┌──────────▼──────────────────────┐
-│  Schemas (Pydantic)             │  ← Validação
-└──────────┬──────────────────────┘
-           │
-┌──────────▼──────────────────────┐
-│  Services (Lógica de Negócio)   │  ← Business logic
-└──────────┬──────────────────────┘
-           │
-    ┌──────┴──────┐
-    │             │
-┌───▼──────┐  ┌──▼────────────────┐
-│Database  │  │Payment Provider   │  ← Abstração agnóstica
-└──────────┘  └───────────────────┘
-                     │
-              ┌──────▼────────┐
-              │Mercado Pago   │
-              │API (/v1/...)  │
-              └───────────────┘
-```
-
-### Padrões Implementados
-- **Hexagonal Architecture** (Ports & Adapters)
-- **Provider Pattern** - Pronto para Stripe, Asaas, etc.
-- **Repository Pattern** - Abstração de dados
-- **Service Layer** - Lógica de negócio isolada
-- **Dependency Injection** - Sem acoplamento
-- **SOLID Principles** - Código limpo e manutenível
-
-## 🔒 Segurança
-
-- ✅ Validação HMAC SHA256 de webhooks
-- ✅ Credenciais em variáveis de ambiente (não hardcoded)
-- ✅ Validação Pydantic de entrada
-- ✅ Type hints para segurança estática
-- ✅ Logging auditável
-
-## 📦 Estrutura do Projeto
-
-```
-.
-├── payments/mercadopago_pix/         # Módulo principal
-│   ├── core/                          # Domain layer
-│   │   ├── config.py                  # Configurações
-│   │   ├── entities.py                # Entidades de domínio
-│   │   ├── exceptions.py              # Exceções
-│   │   ├── services.py                # Serviço
-│   │   ├── webhook.py                 # Processador webhook
-│   │   ├── providers/                 # Interfaces
-│   │   └── repositories/              # Interfaces
-│   ├── flask_integration/             # Adapter Flask
-│   │   ├── module.py                  # PixPaymentModule
-│   │   ├── routes.py                  # Blueprints HTTP
-│   │   ├── repositories.py            # SQLAlchemy adapter
-│   │   └── config_loader.py           # Carregador env
-│   ├── providers/                     # Implementações
-│   │   └── mercadopago.py             # Provider MP
-│   ├── models/                        # ORM (SQLAlchemy)
-│   ├── schemas/                       # Validação (Pydantic)
-│   ├── exceptions/                    # Exceções
-│   ├── utils/                         # Utilitários
-│   └── webhooks/                      # Webhooks
-├── tests/
-│   └── test_module.py                 # Teste integrado
-├── example_app.py                     # App de exemplo
-├── run_debug_tests.py                 # Ferramenta debug/testes
-├── requirements.txt                   # Dependências
-├── .env.example                       # Template env vars
-└── README.md                          # Este arquivo
-```
-
-## 🔄 Fluxo de Dados
-
-1. **Criação de Pagamento**
-   - POST /payments/pix/ → Routes (validação)
-   - → Service (lógica) → Provider (Mercado Pago API)
-   - → Repository (persistência SQLAlchemy)
-   - → Response com QR Code
-
-2. **Sincronização de Status**
-   - POST /payments/pix/{id}/sync
-   - → Service (busca no MP) → Repository (atualiza BD)
-
-3. **Webhook**
-   - POST /payments/pix/webhook
-   - → WebhookProcessor (valida HMAC)
-   - → Service (processa evento)
-   - → Repository (atualiza BD)
-
-## 💡 Integração em Projetos Existentes
-
-### Monolítico
-```python
-app = Flask(__name__)
-pix = PixPaymentModule(app)
-app.run()
-```
-
-### Com Factory Pattern
-```python
-def create_app():
-    app = Flask(__name__)
-    pix = PixPaymentModule(app)
-    return app
-```
-
-### Acessar Serviço em Rotas
-```python
-@app.route('/my-endpoint', methods=['POST'])
-def my_endpoint():
-    service = pix.get_service()
-    payment = service.create_payment(...)
-    return jsonify(payment.to_dict())
-```
-
-## 🧪 Testes
-
-**Teste Unitário Integrado:**
-```bash
-python -m unittest tests.test_module -q
-```
-
-Cobre:
-- Exceções customizadas
-- Validação de schemas
-- Lógica de serviço
-- Fluxo de rota Flask
-
-**Testes de Debug/Produção:**
-```bash
-python run_debug_tests.py
-# Menu com 5 opções: routes, simple, QR, exaustive, final
-```
-
-## 📋 Pré-requisitos
-
-- Python 3.8+
-- Flask 2.0+
-- SQLAlchemy 1.4+
-- Conta ativa no Mercado Pago
-- Access Token + Webhook Secret
-
-## 🚢 Deploy para Produção
-
-1. **Obter Token Real**
-   - Acesse: https://www.mercadopago.com.br/developers/
-   - Gere token de **PRODUCAO** (sem "TEST-")
-
-2. **Atualizar .env**
-   ```bash
-   MERCADO_PAGO_ACCESS_TOKEN=seu_token_prod_aqui
-   MERCADO_PAGO_WEBHOOK_SECRET=seu_secret_aqui
-   ```
-
-3. **Reiniciar**
-   ```bash
-   python example_app.py
-   ```
-
-**Garantia:** Sem mudanças de código necessárias! O módulo é agnóstico a sandbox/production.
-
-## 📖 Referências
-
-- [Mercado Pago API](https://www.mercadopago.com.br/developers/)
-- [Flask Documentation](https://flask.palletsprojects.com/)
-- [SQLAlchemy ORM](https://docs.sqlalchemy.org/)
-- [Pydantic](https://docs.pydantic.dev/)
-
----
-
-**Status:** ✅ Pronto para Produção | **Arquitetura:** Hexagonal | **Padrões:** SOLID
+- Rodar no sandbox/conta real: OAuth de um médico, cobrança com `application_fee`, formato de
+  `date_of_expiration`, e confirmar que o `x-signature` de pagamentos feitos com token de
+  médico é assinado com o segredo do nosso app.
+- Estorno/cancelamento (ex.: médico faltou) ainda não tem rota.
+- O refresh token do Mercado Pago é de uso único; com vários workers renovando ao mesmo tempo
+  (raro: só nos 7 dias finais de cada 180) um deles pode falhar e o médico reconectar.
+- Rate limit na rota de cobrança, se ficar exposta além do backend.

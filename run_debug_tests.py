@@ -17,6 +17,8 @@ load_dotenv(env_path)
 TOKEN = os.getenv('MERCADO_PAGO_ACCESS_TOKEN')
 BASE_URL = 'http://127.0.0.1:5000'
 MP_API = 'https://api.mercadopago.com/v1'
+PIX_HEADERS = {'X-API-Key': os.getenv('PIX_API_KEY', '')}
+TEST_CPF = '52998224725'  # CPF válido (dígitos verificadores) só para testes
 
 def print_header(title):
     print('\n' + '=' * 80)
@@ -56,10 +58,11 @@ def test_simple():
     payload = {
         'amount': 50.00,
         'description': 'Test Simples',
+        'payer_cpf': TEST_CPF,
         'payer_email': 'test@test.com',
     }
     
-    r = requests.post(f'{BASE_URL}/payments/pix/', json=payload, timeout=10)
+    r = requests.post(f'{BASE_URL}/payments/pix/', headers=PIX_HEADERS, json=payload, timeout=10)
     
     print(f'Status: {r.status_code}')
     print(f'Resposta:\n')
@@ -88,11 +91,12 @@ def test_diagnostico():
     payload = {
         'amount': 10.00,
         'description': 'Diagnostico QR Code PIX',
+        'payer_cpf': TEST_CPF,
         'payer_email': 'diag@test.com',
         'external_reference': f'DIAG_QR_{int(datetime.now().timestamp())}'
     }
     
-    r = requests.post(f'{BASE_URL}/payments/pix/', json=payload, timeout=10)
+    r = requests.post(f'{BASE_URL}/payments/pix/', headers=PIX_HEADERS, json=payload, timeout=10)
     payment_data = r.json()
     mp_id = payment_data.get('payment_id')
     qr_code = payment_data.get('qr_code')
@@ -161,9 +165,10 @@ def test_exaustivo():
     
     # Test 2: API Endpoints
     print('[TESTE 2] Disponibilidade dos Endpoints')
-    r = requests.post(f'{BASE_URL}/payments/pix/', json={
+    r = requests.post(f'{BASE_URL}/payments/pix/', headers=PIX_HEADERS, json={
         'amount': 50.00,
         'description': 'Test 1',
+        'payer_cpf': TEST_CPF,
         'payer_email': 'test1@test.com',
         'external_reference': f'TEST_{datetime.now().timestamp()}'.replace('.', '_')
     }, timeout=10)
@@ -175,7 +180,7 @@ def test_exaustivo():
     payment1 = r.json()
     id1 = payment1.get('id')
     
-    r = requests.get(f'{BASE_URL}/payments/pix/', timeout=10)
+    r = requests.get(f'{BASE_URL}/payments/pix/', headers=PIX_HEADERS, timeout=10)
     if print_result('  GET /payments/pix/ retorna 200', r.status_code == 200):
         passed += 1
     else:
@@ -184,9 +189,10 @@ def test_exaustivo():
     
     # Test 3: Data Integrity
     print('[TESTE 3] Integridade dos Dados')
-    r = requests.post(f'{BASE_URL}/payments/pix/', json={
+    r = requests.post(f'{BASE_URL}/payments/pix/', headers=PIX_HEADERS, json={
         'amount': 123.45,
         'description': 'Integrity Test',
+        'payer_cpf': TEST_CPF,
         'payer_email': 'integrity@test.com',
         'external_reference': 'INTEGRITY_001'
     }, timeout=10)
@@ -204,9 +210,10 @@ def test_exaustivo():
     
     # Test 4: QR Code
     print('[TESTE 4] Geracao de QR Code')
-    r = requests.post(f'{BASE_URL}/payments/pix/', json={
+    r = requests.post(f'{BASE_URL}/payments/pix/', headers=PIX_HEADERS, json={
         'amount': 100.00,
         'description': 'QR Test',
+        'payer_cpf': TEST_CPF,
         'payer_email': 'qr@test.com',
         'external_reference': 'QR_001'
     }, timeout=10)
@@ -227,9 +234,10 @@ def test_exaustivo():
     print('[TESTE 5] Integracao com Mercado Pago')
     headers = {'Authorization': f'Bearer {TOKEN}'}
     
-    r = requests.post(f'{BASE_URL}/payments/pix/', json={
+    r = requests.post(f'{BASE_URL}/payments/pix/', headers=PIX_HEADERS, json={
         'amount': 75.50,
         'description': 'MP Integration Test',
+        'payer_cpf': TEST_CPF,
         'payer_email': 'mp@test.com',
         'external_reference': 'MP_001'
     }, timeout=10)
@@ -253,9 +261,10 @@ def test_exaustivo():
     
     # Test 6: Error Handling
     print('[TESTE 6] Tratamento de Erros')
-    r = requests.post(f'{BASE_URL}/payments/pix/', json={
+    r = requests.post(f'{BASE_URL}/payments/pix/', headers=PIX_HEADERS, json={
         'amount': -100,
         'description': 'Error Test',
+        'payer_cpf': TEST_CPF,
         'payer_email': 'error@test.com',
     }, timeout=10)
     if print_result('  Rejeita valor negativo (4xx)', 400 <= r.status_code < 500):
@@ -263,9 +272,10 @@ def test_exaustivo():
     else:
         failed += 1
     
-    r = requests.post(f'{BASE_URL}/payments/pix/', json={
+    r = requests.post(f'{BASE_URL}/payments/pix/', headers=PIX_HEADERS, json={
         'amount': 100,
         'description': 'Error Test',
+        'payer_cpf': TEST_CPF,
         'payer_email': 'invalid-email',
     }, timeout=10)
     if print_result('  Rejeita email invalido (4xx)', 400 <= r.status_code < 500):
@@ -307,9 +317,10 @@ def test_final():
     
     print('[2] CRIACAO DE PAGAMENTO')
     print('-' * 80)
-    r = requests.post(f'{BASE_URL}/payments/pix/', json={
+    r = requests.post(f'{BASE_URL}/payments/pix/', headers=PIX_HEADERS, json={
         'amount': 123.45,
         'description': 'Teste Final - Producao',
+        'payer_cpf': TEST_CPF,
         'payer_email': 'teste.final@example.com',
         'external_reference': f'FINAL_TEST_{int(datetime.now().timestamp())}'
     }, timeout=10)

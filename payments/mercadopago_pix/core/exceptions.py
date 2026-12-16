@@ -19,6 +19,11 @@ class PaymentNotFound(PaymentException):
         super().__init__(f"Pagamento {payment_id} não encontrado", "PAYMENT_NOT_FOUND", 404)
 
 
+class SellerNotFound(PaymentException):
+    def __init__(self, seller_id: str):
+        super().__init__(f"Médico {seller_id} não encontrado", "SELLER_NOT_FOUND", 404)
+
+
 class InvalidPaymentData(PaymentException):
     def __init__(self, message: str):
         super().__init__(message, "INVALID_PAYMENT_DATA", 400)

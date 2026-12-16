@@ -2,32 +2,66 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from .entities import PixPaymentEntity
-from .exceptions import InvalidPaymentData, PaymentNotFound, PaymentProviderException
+from .exceptions import InvalidPaymentData, PaymentNotFound
 from .providers.base import PaymentProvider
 from .repositories.base import PaymentRepository
+from .sellers import SellerService
+from .validators import compute_fee, normalize_cpf
 
 logger = logging.getLogger(__name__)
+
+# Um status nunca "volta" (ex.: webhook atrasado dizendo pending depois de approved).
+_STATUS_RANK = {
+    "pending": 0,
+    "processing": 0,
+    "authorized": 1,
+    "approved": 2,
+    "rejected": 2,
+    "cancelled": 2,
+    "disputed": 2,
+    "refunded": 3,
+    "chargeback": 3,
+}
+
+
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
 class PixPaymentService:
     """Serviço de negócio independente de framework para pagamentos PIX."""
 
-    def __init__(self, provider: PaymentProvider, repository: PaymentRepository, min_amount: float = 0.01, max_amount: float = 999999.99):
+    def __init__(
+        self,
+        provider: PaymentProvider,
+        repository: PaymentRepository,
+        seller_service: Optional[SellerService] = None,
+        min_amount: float = 0.01,
+        max_amount: float = 999999.99,
+        timeout_minutes: int = 30,
+        default_payer_email: Optional[str] = None,
+    ):
         self.provider = provider
         self.repository = repository
+        self.seller_service = seller_service
         self.min_amount = min_amount
         self.max_amount = max_amount
+        self.timeout_minutes = timeout_minutes
+        self.default_payer_email = default_payer_email
 
     def create_payment(
         self,
         amount: float,
         description: str,
-        payer_email: str,
+        payer_cpf: str,
+        payer_email: Optional[str] = None,
+        payer_name: Optional[str] = None,
         external_reference: Optional[str] = None,
+        seller_id: Optional[str] = None,
         metadata: Optional[dict] = None,
     ) -> PixPaymentEntity:
         if amount <= 0 or amount < self.min_amount or amount > self.max_amount:
@@ -36,23 +70,40 @@ class PixPaymentService:
         if not description or len(description) > 500:
             raise InvalidPaymentData("Descrição deve ter entre 1 e 500 caracteres")
 
+        cpf = normalize_cpf(payer_cpf)
+
+        payer_email = payer_email or self.default_payer_email
         if not payer_email:
             raise InvalidPaymentData("Email do pagador é obrigatório")
 
         external_reference = external_reference or f"PIX_{uuid.uuid4().hex[:12].upper()}"
 
-        try:
-            existing = self.repository.get_by_external_reference(external_reference)
-            if existing:
-                raise InvalidPaymentData(f"Referência externa '{external_reference}' já existe")
-        except PaymentNotFound:
-            pass
+        existing = self._find_by_reference(external_reference)
+        if existing:
+            if self._is_same_open_charge(existing, amount, seller_id):
+                logger.info("Cobrança %s já existe e segue aberta; reaproveitando", external_reference)
+                return existing
+            raise InvalidPaymentData(f"Referência externa '{external_reference}' já existe")
+
+        access_token, fee_percent = self._charge_auth(seller_id)
+        fee_amount = compute_fee(amount, fee_percent)
+        expires_at = datetime.now(timezone.utc) + timedelta(minutes=self.timeout_minutes)
+
+        # Chave estável: se o totem repetir a chamada (ou o banco falhar depois do
+        # provedor aceitar), o Mercado Pago devolve a mesma cobrança em vez de duplicar.
+        idempotency_key = str(uuid.uuid5(uuid.NAMESPACE_URL, f"pix:{seller_id or 'platform'}:{external_reference}"))
 
         provider_response = self.provider.create_payment(
             amount=amount,
             description=description,
             payer_email=payer_email,
+            payer_document=cpf,
+            payer_name=payer_name,
             external_reference=external_reference,
+            idempotency_key=idempotency_key,
+            access_token=access_token,
+            application_fee=fee_amount,
+            expires_at=expires_at,
             metadata=metadata,
         )
 
@@ -66,7 +117,11 @@ class PixPaymentService:
             payer_email=payer_email,
             qr_code=provider_response.qr_code,
             copy_paste_code=provider_response.copy_paste_code,
-            custom_metadata=provider_response.metadata or metadata,
+            custom_metadata={**(metadata or {}), **(provider_response.metadata or {})} or None,
+            seller_id=seller_id,
+            fee_percent=fee_percent,
+            fee_amount=fee_amount,
+            expires_at=expires_at,
             created_at=datetime.now(timezone.utc),
             updated_at=datetime.now(timezone.utc),
         )
@@ -90,23 +145,58 @@ class PixPaymentService:
 
     def update_payment_status(self, payment_id: str, new_status: str, metadata: Optional[dict] = None) -> PixPaymentEntity:
         payment = self.repository.get_by_id(payment_id)
-        payment.status = new_status
-
-        if metadata:
-            payment.custom_metadata = payment.custom_metadata or {}
-            payment.custom_metadata.update(metadata)
-
-        return self.repository.update(payment)
+        return self._apply_status(payment, new_status, metadata)
 
     def sync_payment_status(self, payment_id: str) -> PixPaymentEntity:
+        """Consulta o provedor (com o token do médico) e atualiza o status local."""
         payment = self.get_payment(payment_id)
-        provider_response = self.provider.get_payment(payment.payment_id)
+        token = self.seller_service.access_token_for(payment.seller_id) if payment.seller_id else None
+        provider_response = self.provider.get_payment(payment.payment_id, access_token=token)
+        return self._apply_status(payment, provider_response.status, provider_response.metadata)
 
-        if provider_response.status != payment.status:
-            payment.status = provider_response.status
-            if provider_response.metadata:
-                payment.custom_metadata = provider_response.metadata
+    def sync_by_provider_payment_id(self, provider_payment_id: str) -> PixPaymentEntity:
+        """Usado pelo webhook: levanta PaymentNotFound se a cobrança não for nossa (ainda)."""
+        payment = self.repository.get_by_provider_payment_id(str(provider_payment_id))
+        return self.sync_payment_status(payment.id)
 
-            payment = self.repository.update(payment)
+    # -- internos ---------------------------------------------------------
 
-        return payment
+    def _apply_status(self, payment: PixPaymentEntity, new_status: str, metadata: Optional[dict]) -> PixPaymentEntity:
+        changed = False
+
+        current_rank = _STATUS_RANK.get(payment.status, -1)
+        new_rank = _STATUS_RANK.get(new_status)
+        if new_status != payment.status and new_rank is not None and new_rank >= current_rank:
+            payment.status = new_status
+            changed = True
+        elif new_status != payment.status:
+            logger.info("Status %s ignorado para %s (atual: %s)", new_status, payment.id, payment.status)
+
+        if metadata:
+            merged = {**(payment.custom_metadata or {}), **metadata}
+            if merged != payment.custom_metadata:
+                payment.custom_metadata = merged
+                changed = True
+
+        return self.repository.update(payment) if changed else payment
+
+    def _find_by_reference(self, external_reference: str) -> Optional[PixPaymentEntity]:
+        try:
+            return self.repository.get_by_external_reference(external_reference)
+        except PaymentNotFound:
+            return None
+
+    @staticmethod
+    def _is_same_open_charge(existing: PixPaymentEntity, amount: float, seller_id: Optional[str]) -> bool:
+        if existing.status != "pending" or existing.amount != amount or existing.seller_id != seller_id:
+            return False
+        return existing.expires_at is None or _aware(existing.expires_at) > datetime.now(timezone.utc)
+
+    def _charge_auth(self, seller_id: Optional[str]) -> tuple[Optional[str], float]:
+        if not seller_id:
+            # Conta da própria plataforma (testes): sem taxa, pois não há a quem repassar.
+            return None, 0.0
+        if self.seller_service is None:
+            raise InvalidPaymentData("Cobrança com médico não está habilitada neste módulo")
+        auth = self.seller_service.credentials_for_charge(seller_id)
+        return auth.access_token, auth.fee_percent
