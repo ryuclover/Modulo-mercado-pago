@@ -89,3 +89,4 @@ pix_payments.db
 # ngrok
 ngrok.exe
 ngrok_page.html
+.venv/

@@ -108,6 +108,22 @@ class SellerService:
         logger.info("Médico %s conectou a conta Mercado Pago", seller.id)
         return self.repository.update(seller)
 
+    def disconnect(self, seller_id: str) -> SellerEntity:
+        """Esquece os tokens do médico e desativa o recebimento; o cadastro e a taxa ficam.
+
+        O Mercado Pago não tem revogação por API: a autorização some de vez quando o
+        médico remove o app em "Aplicações conectadas" na conta dele.
+        """
+        seller = self.repository.get_by_id(seller_id)
+        seller.access_token = None
+        seller.refresh_token = None
+        seller.token_expires_at = None
+        seller.mp_user_id = None
+        seller.oauth_state = None
+        seller.active = False
+        logger.info("Médico %s desconectou a conta Mercado Pago", seller.id)
+        return self.repository.update(seller)
+
     def get(self, seller_id: str) -> SellerEntity:
         return self.repository.get_by_id(seller_id)
 

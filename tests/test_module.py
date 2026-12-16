@@ -63,6 +63,9 @@ class FakeMercadoPago:
                     },
                 },
             )
+        if method == "POST" and url.endswith("/refunds"):
+            self.payment_status = "refunded"
+            return FakeResponse(201, {"id": 555, "status": "approved"})
         if method == "GET" and "/payments/" in url:
             return FakeResponse(200, {"id": int(url.rsplit("/", 1)[1]), "status": self.payment_status, "status_detail": "x"})
         return FakeResponse(404, {})
@@ -374,6 +377,51 @@ class TestWebhook(PixTestCase):
         shown = self.client.get(f"/payments/pix/{created['id']}", headers=AUTH).get_json()
         self.assertEqual(shown["status"], "approved")
         self.assertEqual(shown["custom_metadata"]["status_detail"], "x")
+
+    def test_manual_refund_uses_seller_token_and_marks_refunded(self):
+        seller_id = self.connect_seller()
+        created = self.charge(seller_id).get_json()
+        refused = self.client.post(f"/payments/pix/{created['id']}/refund", headers=AUTH)
+        self.assertEqual(refused.status_code, 400)  # ainda não foi paga
+
+        self.fake.payment_status = "approved"
+        self.notify(created["payment_id"])
+        done = self.client.post(f"/payments/pix/{created['id']}/refund", headers=AUTH)
+        self.assertEqual(done.status_code, 200, done.get_json())
+        self.assertEqual(done.get_json()["status"], "refunded")
+        self.assertEqual(done.get_json()["custom_metadata"]["refund_id"], "555")
+
+        call = [c for c in self.fake.calls if c["url"].endswith("/refunds")][-1]
+        self.assertIn("seller-token", call["headers"]["Authorization"])
+        self.assertIn("X-Idempotency-Key", call["headers"])
+        again = self.client.post(f"/payments/pix/{created['id']}/refund", headers=AUTH)
+        self.assertEqual(again.status_code, 200)
+        self.assertEqual(len([c for c in self.fake.calls if c["url"].endswith("/refunds")]), 1)
+
+    def test_auto_refund_only_for_flagged_charges(self):
+        seller_id = self.connect_seller()
+        normal = self.charge(seller_id, ref="NORMAL").get_json()
+        test = self.charge(seller_id, ref="TESTE", metadata={"auto_refund": True}).get_json()
+
+        self.fake.payment_status = "approved"
+        self.assertEqual(self.notify(normal["payment_id"]).get_json()["status"], "approved")
+        self.assertEqual(self.notify(test["payment_id"]).get_json()["status"], "refunded")
+        refunds = [c for c in self.fake.calls if c["url"].endswith("/refunds")]
+        self.assertEqual(len(refunds), 1)
+        self.assertTrue(refunds[0]["url"].split("/")[-2] == str(test["payment_id"]))
+
+    def test_disconnect_forgets_tokens_and_blocks_charges(self):
+        seller_id = self.connect_seller()
+        shown = self.client.post(f"/payments/pix/sellers/{seller_id}/disconnect", headers=AUTH)
+        self.assertEqual(shown.status_code, 200)
+        self.assertFalse(shown.get_json()["connected"])
+        self.assertFalse(shown.get_json()["active"])
+        self.assertEqual(self.charge(seller_id, ref="X").status_code, 400)
+
+        link = self.client.post(f"/payments/pix/sellers/{seller_id}/authorize", headers=AUTH)
+        state = link.get_json()["authorization_url"].split("state=")[1].split("&")[0]
+        self.assertEqual(self.client.get(f"/payments/pix/sellers/oauth/callback?code=abc&state={state}").status_code, 200)
+        self.assertTrue(self.client.get(f"/payments/pix/sellers/{seller_id}", headers=AUTH).get_json()["connected"])
 
     def test_rejects_bad_or_missing_signature(self):
         created = self.charge().get_json()

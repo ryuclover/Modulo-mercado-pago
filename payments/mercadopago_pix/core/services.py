@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from .entities import PixPaymentEntity
-from .exceptions import InvalidPaymentData, PaymentNotFound
+from .exceptions import InvalidPaymentData, PaymentException, PaymentNotFound
 from .providers.base import PaymentProvider
 from .repositories.base import PaymentRepository
 from .sellers import SellerService
@@ -158,7 +158,27 @@ class PixPaymentService:
         payment = self.get_payment(payment_id)
         token = self.seller_service.access_token_for(payment.seller_id) if payment.seller_id else None
         provider_response = self.provider.get_payment(payment.payment_id, access_token=token)
-        return self._apply_status(payment, provider_response.status, provider_response.metadata)
+        payment = self._apply_status(payment, provider_response.status, provider_response.metadata)
+        return self._auto_refund(payment)
+
+    def refund_payment(self, payment_id: str) -> PixPaymentEntity:
+        """Reembolso total de uma cobrança aprovada (o dinheiro e a taxa voltam ao pagador)."""
+        payment = self.get_payment(payment_id)
+        if payment.status == "refunded":
+            return payment
+        if payment.status != "approved":
+            raise InvalidPaymentData("Só é possível reembolsar uma cobrança aprovada")
+
+        token = self.seller_service.access_token_for(payment.seller_id) if payment.seller_id else None
+        refund_id = self.provider.refund_payment(
+            payment.payment_id,
+            idempotency_key=str(uuid.uuid5(uuid.NAMESPACE_URL, f"refund:{payment.id}")),
+            access_token=token,
+        )
+        payment = self._apply_status(payment, payment.status, {"refund_id": refund_id})
+        # O Mercado Pago passa a cobrança para "refunded"; se ainda não, o webhook acerta depois.
+        current = self.provider.get_payment(payment.payment_id, access_token=token)
+        return self._apply_status(payment, current.status, current.metadata)
 
     def sync_by_provider_payment_id(self, provider_payment_id: str) -> PixPaymentEntity:
         """Usado pelo webhook: levanta PaymentNotFound se a cobrança não for nossa (ainda)."""
@@ -185,6 +205,17 @@ class PixPaymentService:
                 changed = True
 
         return self.repository.update(payment) if changed else payment
+
+    def _auto_refund(self, payment: PixPaymentEntity) -> PixPaymentEntity:
+        """Cobranças de teste (metadata.auto_refund) são devolvidas assim que aprovadas."""
+        meta = payment.custom_metadata or {}
+        if payment.status != "approved" or meta.get("auto_refund") is not True or meta.get("refund_id"):
+            return payment
+        try:
+            return self.refund_payment(payment.id)
+        except PaymentException as exc:
+            logger.error("Reembolso automático de %s falhou: %s", payment.id, exc.message)
+            return payment
 
     def _find_by_reference(self, external_reference: str) -> Optional[PixPaymentEntity]:
         try:

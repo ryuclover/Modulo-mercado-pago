@@ -58,6 +58,10 @@ class PaymentProvider(ABC):
     def get_payment(self, payment_id: str, access_token: Optional[str] = None) -> PaymentResponse:
         raise NotImplementedError
 
+    def refund_payment(self, payment_id: str, idempotency_key: str, access_token: Optional[str] = None) -> str:
+        """Reembolso total de uma cobrança aprovada. Devolve o id do reembolso no provedor."""
+        raise NotImplementedError
+
     @abstractmethod
     def validate_webhook(self, headers: Mapping[str, str], query: Mapping[str, str], body: bytes) -> WebhookEvent:
         raise NotImplementedError

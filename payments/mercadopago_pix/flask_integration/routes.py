@@ -137,6 +137,13 @@ def create_pix_blueprint(
         payment = service.sync_payment_status(payment_id)
         return jsonify(PixPaymentResponse.model_validate(payment).model_dump()), 200
 
+    @bp.route("/<payment_id>/refund", methods=["POST"])
+    @require_api_key
+    @handled
+    def refund_payment(payment_id: str):
+        payment = service.refund_payment(payment_id)
+        return jsonify(PixPaymentResponse.model_validate(payment).model_dump()), 200
+
     # ------------------------------------------------------------------ webhook
 
     @bp.route("/webhook", methods=["POST"])
@@ -201,6 +208,12 @@ def create_pix_blueprint(
         def reauthorize_seller(seller_id: str):
             """Gera novo link para o médico (re)conectar a conta do Mercado Pago."""
             return jsonify({"authorization_url": seller_service.authorization_url(seller_id)}), 200
+
+        @bp.route("/sellers/<seller_id>/disconnect", methods=["POST"])
+        @require_api_key
+        @handled
+        def disconnect_seller(seller_id: str):
+            return jsonify(seller_json(seller_service.disconnect(seller_id))), 200
 
         @bp.route("/sellers/oauth/callback", methods=["GET"])
         @handled

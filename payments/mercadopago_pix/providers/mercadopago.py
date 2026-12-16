@@ -112,6 +112,19 @@ class MercadoPagoProvider(PaymentProvider, OAuthProvider):
         except KeyError as exc:
             raise PaymentProviderException("Erro ao processar resposta do Mercado Pago", "MERCADO_PAGO_PARSE_ERROR") from exc
 
+    def refund_payment(self, payment_id: str, idempotency_key: str, access_token: Optional[str] = None) -> str:
+        # Corpo vazio = reembolso total; feito com o token do médico (quem recebeu o dinheiro).
+        data = self._request(
+            "POST",
+            f"{self.base_url}/payments/{payment_id}/refunds",
+            access_token,
+            error_code="MERCADO_PAGO_REFUND_ERROR",
+            error_message="Erro ao reembolsar pagamento no Mercado Pago",
+            extra_headers={"X-Idempotency-Key": idempotency_key},
+            not_found_code="PAYMENT_NOT_FOUND",
+        )
+        return str(data.get("id", ""))
+
     def map_status(self, status: Optional[str]) -> str:
         status_map = {
             "pending": "pending",
